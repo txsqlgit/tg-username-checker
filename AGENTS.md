@@ -14,7 +14,7 @@ Go backend (`modernc.org/sqlite`, zero CGo) with an embedded Russian single-page
 | `internal/storage/` | Pure-Go SQLite store (WAL, `MaxOpenConns(1)`, `ClearAll`) and atomic TXT/CSV/JSON exporter |
 | `internal/scanner/` | Engine state machine (`idle`, `running`, `paused`, `stopping`), dynamic retry queue, `Rescan`, `ClearHistory` |
 | `internal/server/` | Embedded SPA, HTTP API, non-blocking SSE hub |
-| `internal/server/static/index.html` | Single-file Russian GUI (vanilla JS, DOM nodes built with `document.createElement` and `textContent`) |
+| `internal/server/static/index.html` | Single-file Russian Workbench Split GUI in Antigravity Catppuccin Mocha Winter palette (vanilla JS, DOM nodes built strictly with `document.createElement` and `textContent`) |
 | `cmd/server/main.go` | Entry point (`HOST`, `PORT`, `DATA_DIR`, `EXPORT_DIR`) and graceful shutdown |
 
 ## Architecture Invariants

@@ -123,6 +123,9 @@ func TestHealthIndexAndErrors(t *testing.T) {
 	if strings.Contains(strings.ToLower(string(body)), `<script src="http`) {
 		t.Fatalf("index.html contains external script CDN")
 	}
+	if strings.Contains(string(body), "innerHTML") || strings.Contains(string(body), "outerHTML") || strings.Contains(string(body), "insertAdjacentHTML") {
+		t.Fatalf("index.html violates safe DOM invariant (contains HTML injection sink)")
+	}
 
 	// GET /api/health
 	resp, err = http.Get(ts.URL + "/api/health")
@@ -132,7 +135,7 @@ func TestHealthIndexAndErrors(t *testing.T) {
 	var health map[string]any
 	_ = json.NewDecoder(resp.Body).Decode(&health)
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK || health["status"] != "ok" || health["state"] != "idle" || health["version"] != "1.4.0" {
+	if resp.StatusCode != http.StatusOK || health["status"] != "ok" || health["state"] != "idle" || health["version"] != "1.5.0" {
 		t.Fatalf("unexpected health: status=%d body=%+v", resp.StatusCode, health)
 	}
 
