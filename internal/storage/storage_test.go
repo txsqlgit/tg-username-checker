@@ -506,3 +506,248 @@ func TestClearAll(t *testing.T) {
 		t.Fatal("expected clear_one to be unchecked after ClearAll")
 	}
 }
+
+func TestCompositeIndexesExist(t *testing.T) {
+	ctx := context.Background()
+	store, err := Open(filepath.Join(t.TempDir(), "idx.db"))
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	rows, err := store.db.QueryContext(ctx, `SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'results'`)
+	if err != nil {
+		t.Fatalf("query sqlite_master: %v", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	found := map[string]bool{}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			t.Fatalf("scan index name: %v", err)
+		}
+		found[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("rows err: %v", err)
+	}
+	for _, want := range []string{"idx_results_checked_at", "idx_results_status_checked_at"} {
+		if !found[want] {
+			t.Fatalf("missing index %q in %v", want, found)
+		}
+	}
+}
+
+func TestGetCheckedSetAndUsernamesByStatuses(t *testing.T) {
+	ctx := context.Background()
+	store, err := Open(filepath.Join(t.TempDir(), "set.db"))
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	emptySet, err := store.GetCheckedSet(ctx)
+	if err != nil {
+		t.Fatalf("GetCheckedSet empty: %v", err)
+	}
+	if len(emptySet) != 0 {
+		t.Fatalf("expected empty set, got %v", emptySet)
+	}
+
+	emptyUsers, err := store.GetUsernamesByStatuses(ctx, nil)
+	if err != nil || len(emptyUsers) != 0 {
+		t.Fatalf("GetUsernamesByStatuses(nil) = (%v, %v)", emptyUsers, err)
+	}
+
+	batch := []model.CheckResult{
+		{Username: "Alice", Status: model.StatusAvailable, CheckedAt: "2026-05-01T10:01:00Z"},
+		{Username: "bob_err", Status: model.StatusError, CheckedAt: "2026-05-01T10:02:00Z"},
+		{Username: "carol_rl", Status: model.StatusRateLimited, CheckedAt: "2026-05-01T10:03:00Z"},
+		{Username: "dave_unk", Status: model.StatusUnknown, CheckedAt: "2026-05-01T10:04:00Z"},
+	}
+	if err := store.UpsertBatch(ctx, batch); err != nil {
+		t.Fatalf("UpsertBatch failed: %v", err)
+	}
+
+	set, err := store.GetCheckedSet(ctx)
+	if err != nil {
+		t.Fatalf("GetCheckedSet failed: %v", err)
+	}
+	if len(set) != 4 {
+		t.Fatalf("len(set)=%d, want 4", len(set))
+	}
+	for _, want := range []string{"alice", "bob_err", "carol_rl", "dave_unk"} {
+		if _, ok := set[want]; !ok {
+			t.Fatalf("missing %q in checked set", want)
+		}
+	}
+
+	retry, err := store.GetUsernamesByStatuses(ctx, []model.Status{model.StatusError, model.StatusRateLimited, model.StatusError})
+	if err != nil {
+		t.Fatalf("GetUsernamesByStatuses failed: %v", err)
+	}
+	if strings.Join(retry, ",") != "carol_rl,bob_err" {
+		t.Fatalf("retry=%v, want [carol_rl bob_err]", retry)
+	}
+}
+
+func TestUpsertBatchRollsBackOnError(t *testing.T) {
+	ctx := context.Background()
+	store, err := Open(filepath.Join(t.TempDir(), "batch.db"))
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	if err := store.UpsertBatch(ctx, nil); err != nil {
+		t.Fatalf("UpsertBatch(nil) failed: %v", err)
+	}
+
+	err = store.UpsertBatch(ctx, []model.CheckResult{
+		{Username: "first_ok", Status: model.StatusInvalid, CheckedAt: "2026-05-01T10:00:00Z"},
+		{Username: "   ", Status: model.StatusInvalid, CheckedAt: "2026-05-01T10:01:00Z"},
+	})
+	if err == nil {
+		t.Fatal("expected error for empty username in batch")
+	}
+
+	set, err := store.GetCheckedSet(ctx)
+	if err != nil {
+		t.Fatalf("GetCheckedSet failed: %v", err)
+	}
+	if len(set) != 0 {
+		t.Fatalf("expected rollback leaving 0 rows, got %v", set)
+	}
+}
+
+func TestQuerySortedAllowlist(t *testing.T) {
+	ctx := context.Background()
+	store, err := Open(filepath.Join(t.TempDir(), "sort.db"))
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	seed := []model.CheckResult{
+		{Username: "charlie", Status: model.StatusTaken, LatencyMS: 300, CheckedAt: "2026-05-01T10:01:00Z"},
+		{Username: "alpha", Status: model.StatusAvailable, LatencyMS: 50, CheckedAt: "2026-05-01T10:02:00Z"},
+		{Username: "bravo", Status: model.StatusSold, LatencyMS: 150, CheckedAt: "2026-05-01T10:03:00Z"},
+	}
+	if err := store.UpsertBatch(ctx, seed); err != nil {
+		t.Fatalf("UpsertBatch failed: %v", err)
+	}
+
+	items, total, err := store.QuerySorted(ctx, "", "", "username", "asc", 10, 0)
+	if err != nil || total != 3 {
+		t.Fatalf("QuerySorted username asc: total=%d err=%v", total, err)
+	}
+	if items[0].Username != "alpha" || items[1].Username != "bravo" || items[2].Username != "charlie" {
+		t.Fatalf("unexpected username asc: %+v", items)
+	}
+
+	items, _, err = store.QuerySorted(ctx, "", "", "latency", "desc", 10, 0)
+	if err != nil {
+		t.Fatalf("QuerySorted latency desc: %v", err)
+	}
+	if items[0].Username != "charlie" || items[1].Username != "bravo" || items[2].Username != "alpha" {
+		t.Fatalf("unexpected latency desc: %+v", items)
+	}
+
+	items, _, err = store.QuerySorted(ctx, "", "", "status", "asc", 10, 0)
+	if err != nil {
+		t.Fatalf("QuerySorted status asc: %v", err)
+	}
+	if items[0].Status != model.StatusAvailable || items[1].Status != model.StatusSold || items[2].Status != model.StatusTaken {
+		t.Fatalf("unexpected status asc: %+v", items)
+	}
+
+	// Untrusted sort column must safely fall back to default checked_at DESC.
+	items, _, err = store.QuerySorted(ctx, "", "", "username; DROP TABLE results;--", "asc", 10, 0)
+	if err != nil {
+		t.Fatalf("QuerySorted injection fallback failed: %v", err)
+	}
+	if items[0].Username != "bravo" || items[1].Username != "alpha" || items[2].Username != "charlie" {
+		t.Fatalf("unexpected fallback order: %+v", items)
+	}
+}
+
+func TestExporterWriteAllWithFetchAndCSVHardening(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "exports")
+	exp, err := NewExporter(dir)
+	if err != nil {
+		t.Fatalf("NewExporter failed: %v", err)
+	}
+
+	// Nil fetch and canceled context must error cleanly.
+	if err := exp.WriteAllWithFetch(context.Background(), nil); err == nil {
+		t.Fatal("expected error for nil fetch")
+	}
+	cctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := exp.WriteAllWithFetch(cctx, func() ([]model.CheckResult, error) {
+		t.Fatal("fetch must not run when context is canceled")
+		return nil, nil
+	}); err == nil {
+		t.Fatal("expected error for canceled context")
+	}
+
+	// Verify WriteAllWithFetch serializes fetch+write so an earlier slow call
+	// finishes before a later call even runs fetch(), keeping the latest snapshot.
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	go func() {
+		defer wg.Done()
+		_ = exp.WriteAllWithFetch(context.Background(), func() ([]model.CheckResult, error) {
+			close(started)
+			<-release
+			return []model.CheckResult{
+				{Username: "stale_one", Status: model.StatusAvailable, CheckedAt: "2026-05-01T10:00:00Z"},
+			}, nil
+		})
+	}()
+
+	<-started
+	go func() {
+		defer wg.Done()
+		_ = exp.WriteAllWithFetch(context.Background(), func() ([]model.CheckResult, error) {
+			return []model.CheckResult{
+				{Username: "fresh_two", Status: model.StatusAvailable, CheckedAt: "2026-05-01T10:01:00Z"},
+			}, nil
+		})
+	}()
+
+	close(release)
+	wg.Wait()
+
+	txtBytes, err := os.ReadFile(filepath.Join(dir, "available.txt"))
+	if err != nil {
+		t.Fatalf("read available.txt: %v", err)
+	}
+	if string(txtBytes) != "fresh_two\n" {
+		t.Fatalf("expected newer snapshot fresh_two, got %q", string(txtBytes))
+	}
+
+	// Verify hardened sanitizeCSVField cases.
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{"=cmd", "'=cmd"},
+		{"\n=cmd", "'\n=cmd"},
+		{" =cmd", "' =cmd"},
+		{"  +1", "'  +1"},
+		{"\u00a0@foo", "'\u00a0@foo"},
+		{"\t-bad", "'\t-bad"},
+		{"\rcr", "'\rcr"},
+		{"  safe text", "  safe text"},
+		{"", ""},
+	} {
+		if got := sanitizeCSVField(tc.in); got != tc.want {
+			t.Fatalf("sanitizeCSVField(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}

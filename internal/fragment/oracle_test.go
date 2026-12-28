@@ -143,6 +143,12 @@ func TestParseFragmentOfferOracleResponse(t *testing.T) {
 			wantStatus: "UNKNOWN",
 		},
 		{
+			name:       "boolean false min_fee fails closed as UNKNOWN",
+			status:     200,
+			body:       `{"req_id":"","min_fee":false}`,
+			wantStatus: "UNKNOWN",
+		},
+		{
 			name:       "unexpected error string fails closed as UNKNOWN",
 			status:     200,
 			body:       `{"error":"Something unexpected"}`,

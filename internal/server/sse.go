@@ -2,17 +2,29 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
 	"sync"
 )
 
-const sseSubscriberBuffer = 256
+const (
+	sseSubscriberBuffer = 256
+	maxSSESubscribers   = 64
+)
+
+var (
+	// ErrSSEHubClosed is returned when SubscribeSafe is called after Close.
+	ErrSSEHubClosed = errors.New("sse hub closed")
+	// ErrSSELimitReached is returned when the hub already has maxSSESubscribers connected.
+	ErrSSELimitReached = errors.New("too many sse subscribers")
+)
 
 // SSEHub fans out server-sent events to connected HTTP clients without blocking callers.
 type SSEHub struct {
 	mu      sync.RWMutex
+	closed  bool
 	clients map[chan []byte]struct{}
 }
 
@@ -24,9 +36,30 @@ func NewSSEHub() *SSEHub {
 }
 
 // Subscribe registers a client channel and returns an idempotent unsubscribe function.
+// If the hub is already closed, the returned channel is immediately closed.
 func (h *SSEHub) Subscribe() (<-chan []byte, func()) {
+	ch, unsub, err := h.SubscribeSafe()
+	if err != nil {
+		closedCh := make(chan []byte)
+		close(closedCh)
+		return closedCh, func() {}
+	}
+	return ch, unsub
+}
+
+// SubscribeSafe registers a client channel while enforcing the shutdown closed flag
+// and maximum concurrent subscriber cap.
+func (h *SSEHub) SubscribeSafe() (<-chan []byte, func(), error) {
 	ch := make(chan []byte, sseSubscriberBuffer)
 	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return nil, nil, ErrSSEHubClosed
+	}
+	if len(h.clients) >= maxSSESubscribers {
+		h.mu.Unlock()
+		return nil, nil, ErrSSELimitReached
+	}
 	h.clients[ch] = struct{}{}
 	h.mu.Unlock()
 
@@ -41,7 +74,7 @@ func (h *SSEHub) Subscribe() (<-chan []byte, func()) {
 			h.mu.Unlock()
 		})
 	}
-	return ch, unsubscribe
+	return ch, unsubscribe, nil
 }
 
 // SubscriberCount returns the number of currently connected SSE clients.
@@ -61,6 +94,9 @@ func (h *SSEHub) Broadcast(event string, payload any) {
 
 	h.mu.RLock()
 	defer h.mu.RUnlock()
+	if h.closed {
+		return
+	}
 	for ch := range h.clients {
 		select {
 		case ch <- msg:
@@ -70,10 +106,11 @@ func (h *SSEHub) Broadcast(event string, payload any) {
 	}
 }
 
-// Close disconnects all active SSE subscribers.
+// Close marks the hub closed and disconnects all active SSE subscribers.
 func (h *SSEHub) Close() {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	h.closed = true
 	for ch := range h.clients {
 		delete(h.clients, ch)
 		close(ch)

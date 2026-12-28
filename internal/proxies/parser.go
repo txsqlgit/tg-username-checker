@@ -38,9 +38,22 @@ func EntryKey(p *model.ProxyEntry) string {
 	return buildCanonicalRaw(p.Scheme, p.Host, p.Port, p.Username, p.Password)
 }
 
-// ParseList parses a mixed-format proxy list, validates and filters unsafe hosts,
-// masks credentials in Display, and deduplicates entries by canonical key.
+// ParseList parses a mixed-format proxy list for custom pools, validates and filters
+// unsafe hosts (loopback, unspecified, 0.0.0.0/8, link-local, multicast, broadcast,
+// CGNAT, NAT64, AWS IPv6 IMDS), masks credentials in Display, and deduplicates entries
+// by canonical key. RFC1918/ULA private LAN proxies remain allowed in custom mode.
 func ParseList(raw string, defaultScheme string) (entries []model.ProxyEntry, rejected int, duplicates int) {
+	return parseListWithOptions(raw, defaultScheme, false, false)
+}
+
+// ParseListStrict parses a proxy list for public/GitHub feeds, rejecting all private
+// IP ranges (RFC1918 and IPv6 ULA fc00::/7) in addition to loopback/IMDS/CGNAT/NAT64
+// and marking every returned entry with PublicFeed=true.
+func ParseListStrict(raw string, defaultScheme string) (entries []model.ProxyEntry, rejected int, duplicates int) {
+	return parseListWithOptions(raw, defaultScheme, true, true)
+}
+
+func parseListWithOptions(raw string, defaultScheme string, blockPrivate bool, publicFeed bool) (entries []model.ProxyEntry, rejected int, duplicates int) {
 	defScheme := NormalizeDefaultScheme(defaultScheme)
 	seen := make(map[string]struct{})
 
@@ -51,7 +64,7 @@ func ParseList(raw string, defaultScheme string) (entries []model.ProxyEntry, re
 			continue
 		}
 
-		entry, ok := parseLine(cleaned, defScheme)
+		entry, ok := parseLine(cleaned, defScheme, blockPrivate, publicFeed)
 		if !ok {
 			rejected++
 			continue
@@ -86,7 +99,7 @@ func stripLineComment(line string) string {
 	return s
 }
 
-func parseLine(line string, defaultScheme string) (model.ProxyEntry, bool) {
+func parseLine(line string, defaultScheme string, blockPrivate bool, publicFeed bool) (model.ProxyEntry, bool) {
 	scheme := defaultScheme
 	rest := line
 	hasExplicitScheme := false
@@ -144,7 +157,7 @@ func parseLine(line string, defaultScheme string) (model.ProxyEntry, bool) {
 		}
 	}
 
-	normHost, ok := validateHost(host)
+	normHost, ok := validateHost(host, blockPrivate)
 	if !ok || port < 1 || port > 65535 {
 		return model.ProxyEntry{}, false
 	}
@@ -154,13 +167,14 @@ func parseLine(line string, defaultScheme string) (model.ProxyEntry, bool) {
 	display := buildMaskedDisplay(scheme, normHost, port, hasAuth)
 
 	return model.ProxyEntry{
-		Raw:      canonicalRaw,
-		Scheme:   scheme,
-		Host:     normHost,
-		Port:     port,
-		Username: user,
-		Password: pass,
-		Display:  display,
+		Raw:        canonicalRaw,
+		Scheme:     scheme,
+		Host:       normHost,
+		Port:       port,
+		Username:   user,
+		Password:   pass,
+		Display:    display,
+		PublicFeed: publicFeed,
 	}, true
 }
 
@@ -280,7 +294,7 @@ func parsePort(s string) (int, bool) {
 	return p, true
 }
 
-func validateHost(host string) (string, bool) {
+func validateHost(host string, blockPrivate bool) (string, bool) {
 	h := strings.ToLower(strings.TrimSpace(host))
 	if h == "" {
 		return "", false
@@ -297,7 +311,7 @@ func validateHost(host string) (string, bool) {
 		if addr.Zone() != "" {
 			return "", false
 		}
-		if isDisallowedAddr(addr) || isDisallowedAddr(addr.Unmap()) {
+		if isDisallowedAddr(addr, blockPrivate) || isDisallowedAddr(addr.Unmap(), blockPrivate) {
 			return "", false
 		}
 		return addr.String(), true
@@ -355,12 +369,36 @@ func allNumericLabels(labels []string) bool {
 	return true
 }
 
-func isDisallowedAddr(addr netip.Addr) bool {
-	return addr.IsLoopback() ||
+var (
+	prefixThisNetwork   = netip.MustParsePrefix("0.0.0.0/8")
+	prefixCGNAT         = netip.MustParsePrefix("100.64.0.0/10")
+	prefixBroadcastIPv4 = netip.MustParsePrefix("255.255.255.255/32")
+	prefixNAT64         = netip.MustParsePrefix("64:ff9b::/96")
+	addrAWSIPv6IMDS     = netip.MustParseAddr("fd00:ec2::254")
+)
+
+func isDisallowedAddr(addr netip.Addr, blockPrivate bool) bool {
+	if !addr.IsValid() {
+		return true
+	}
+	if addr.IsLoopback() ||
 		addr.IsUnspecified() ||
 		addr.IsLinkLocalUnicast() ||
 		addr.IsLinkLocalMulticast() ||
-		addr.IsMulticast()
+		addr.IsMulticast() {
+		return true
+	}
+	if prefixThisNetwork.Contains(addr) ||
+		prefixCGNAT.Contains(addr) ||
+		prefixBroadcastIPv4.Contains(addr) ||
+		prefixNAT64.Contains(addr) ||
+		addr == addrAWSIPv6IMDS {
+		return true
+	}
+	if blockPrivate && addr.IsPrivate() {
+		return true
+	}
+	return false
 }
 
 func isDigitsAndDots(s string) bool {

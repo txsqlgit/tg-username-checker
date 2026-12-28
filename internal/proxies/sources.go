@@ -8,6 +8,7 @@ import (
 	"io"
 	"math/big"
 	"net/http"
+	"sort"
 	"strings"
 	"sync"
 
@@ -28,20 +29,8 @@ type ProxySource struct {
 
 // DefaultProxySources is the single source of truth for curated high-yield,
 // anonymous/elite public proxy lists ordered by live dual-target survival rate
-// against fragment.com and t.me.
+// against fragment.com/stars/buy and t.me.
 var DefaultProxySources = []ProxySource{
-	{
-		Name:          "proxmint-elite",
-		URL:           "https://raw.githubusercontent.com/proxmint/free-proxy-list/main/proxies/elite.txt",
-		DefaultScheme: "http",
-		Priority:      1,
-	},
-	{
-		Name:          "monosans-http",
-		URL:           "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt",
-		DefaultScheme: "http",
-		Priority:      1,
-	},
 	{
 		Name:          "proxyscrape-v4-http-elite",
 		URL:           "https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&protocol=http&proxy_format=protocolipport&format=text&anonymity=elite&timeout=5000",
@@ -49,8 +38,14 @@ var DefaultProxySources = []ProxySource{
 		Priority:      1,
 	},
 	{
-		Name:          "proxyscrape-v4-socks5",
-		URL:           "https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&protocol=socks5&proxy_format=protocolipport&format=text&timeout=5000",
+		Name:          "vpslab-http-elite",
+		URL:           "https://raw.githubusercontent.com/VPSLabCloud/VPSLab-Free-Proxy-List/main/http_elite.txt",
+		DefaultScheme: "http",
+		Priority:      1,
+	},
+	{
+		Name:          "proxmint-socks5",
+		URL:           "https://raw.githubusercontent.com/proxmint/free-proxy-list/main/proxies/socks5.txt",
 		DefaultScheme: "socks5",
 		Priority:      1,
 	},
@@ -62,16 +57,23 @@ var DefaultProxySources = []ProxySource{
 		StripTrailingTag: true,
 	},
 	{
+		Name:          "proxmint-elite",
+		URL:           "https://raw.githubusercontent.com/proxmint/free-proxy-list/main/proxies/elite.txt",
+		DefaultScheme: "http",
+		Priority:      1,
+	},
+	{
+		Name:             "zloi-hideip-socks5",
+		URL:              "https://raw.githubusercontent.com/zloi-user/hideip.me/main/socks5.txt",
+		DefaultScheme:    "socks5",
+		Priority:         1,
+		StripTrailingTag: true,
+	},
+	{
 		Name:          "monosans-socks5",
 		URL:           "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/socks5.txt",
 		DefaultScheme: "socks5",
 		Priority:      1,
-	},
-	{
-		Name:          "proxifly-http",
-		URL:           "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/protocols/http/data.txt",
-		DefaultScheme: "http",
-		Priority:      2,
 	},
 	{
 		Name:          "iplocate-http",
@@ -80,10 +82,34 @@ var DefaultProxySources = []ProxySource{
 		Priority:      2,
 	},
 	{
+		Name:          "vpslab-http-ssl",
+		URL:           "https://raw.githubusercontent.com/VPSLabCloud/VPSLab-Free-Proxy-List/main/http_ssl.txt",
+		DefaultScheme: "http",
+		Priority:      2,
+	},
+	{
 		Name:          "monosans-socks4",
 		URL:           "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/socks4.txt",
 		DefaultScheme: "socks4",
 		Priority:      2,
+	},
+	{
+		Name:          "monosans-http",
+		URL:           "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt",
+		DefaultScheme: "http",
+		Priority:      2,
+	},
+	{
+		Name:          "proxyscrape-v4-socks5",
+		URL:           "https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&protocol=socks5&proxy_format=protocolipport&format=text&timeout=5000",
+		DefaultScheme: "socks5",
+		Priority:      2,
+	},
+	{
+		Name:          "proxifly-http",
+		URL:           "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/protocols/http/data.txt",
+		DefaultScheme: "http",
+		Priority:      3,
 	},
 }
 
@@ -131,7 +157,18 @@ func (m *Manager) FetchSources(ctx context.Context, sources []ProxySource) (fetc
 		return 0, 0, 0, errors.New("no proxy sources configured")
 	}
 
-	client := newStrictDirectClient(defaultFetchTimeout)
+	m.mu.RLock()
+	checking := m.checking
+	fetchFactory := m.fetchClient
+	m.mu.RUnlock()
+	if checking {
+		return 0, 0, 0, ErrHealthCheckInProgress
+	}
+
+	if fetchFactory == nil {
+		fetchFactory = newStrictDirectClient
+	}
+	client := fetchFactory(defaultFetchTimeout)
 	defer client.CloseIdleConnections()
 
 	type fetchResult struct {
@@ -160,7 +197,7 @@ func (m *Manager) FetchSources(ctx context.Context, sources []ProxySource) (fetc
 			if s.StripTrailingTag {
 				body = stripTrailingTags(body)
 			}
-			parsed, rej, dup := ParseList(body, s.DefaultScheme)
+			parsed, rej, dup := ParseListStrict(body, s.DefaultScheme)
 			results[idx] = fetchResult{
 				src:        s,
 				entries:    parsed,
@@ -170,6 +207,20 @@ func (m *Manager) FetchSources(ctx context.Context, sources []ProxySource) (fetc
 		}(i, src)
 	}
 	wg.Wait()
+
+	// Sort by priority tier before deduplication so duplicates always keep
+	// the highest-priority source tier regardless of input ordering.
+	sort.SliceStable(results, func(i, j int) bool {
+		pi := results[i].src.Priority
+		if pi <= 0 {
+			pi = 1
+		}
+		pj := results[j].src.Priority
+		if pj <= 0 {
+			pj = 1
+		}
+		return pi < pj
+	})
 
 	var (
 		succeeded int
@@ -191,6 +242,7 @@ func (m *Manager) FetchSources(ctx context.Context, sources []ProxySource) (fetc
 
 		unique := make([]model.ProxyEntry, 0, len(r.entries))
 		for _, e := range r.entries {
+			e.PublicFeed = true
 			k := EntryKey(&e)
 			if _, exists := seenKeys[k]; exists {
 				duplicates++
@@ -225,6 +277,10 @@ func (m *Manager) FetchSources(ctx context.Context, sources []ProxySource) (fetc
 	entries := interleaveByPriority(tierOrder, tiers)
 
 	m.mu.Lock()
+	if m.checking {
+		m.mu.Unlock()
+		return 0, 0, 0, ErrHealthCheckInProgress
+	}
 	m.github = newProxyPool(entries)
 	m.mu.Unlock()
 

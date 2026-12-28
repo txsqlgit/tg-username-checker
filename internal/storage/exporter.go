@@ -2,8 +2,10 @@ package storage
 
 import (
 	"bytes"
+	"context"
 	"encoding/csv"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -11,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode"
 
 	"github.com/k3bit/tg-username-checker/internal/model"
 )
@@ -39,7 +42,7 @@ func NewExporter(exportDir string) (*Exporter, error) {
 	if dir == "" {
 		dir = "exports"
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("storage: create export dir: %w", err)
 	}
 	return &Exporter{exportDir: dir}, nil
@@ -65,10 +68,49 @@ func (e *Exporter) WriteAll(results []model.CheckResult) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
-	if err := os.MkdirAll(e.exportDir, 0o755); err != nil {
-		return fmt.Errorf("storage: ensure export dir: %w", err)
+	return e.writeFilesLocked(txtData, csvData, jsonData)
+}
+
+// WriteAllWithFetch acquires the exporter mutex across both fetch() and all
+// atomic file writes so a slow background export can never overwrite a newer snapshot.
+func (e *Exporter) WriteAllWithFetch(ctx context.Context, fetch func() ([]model.CheckResult, error)) error {
+	if fetch == nil {
+		return errors.New("storage: nil fetch function")
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 	}
 
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+
+	results, err := fetch()
+	if err != nil {
+		return err
+	}
+
+	txtData := FormatAvailableTXT(results)
+	csvData, err := FormatCSV(results)
+	if err != nil {
+		return fmt.Errorf("storage: format csv: %w", err)
+	}
+	jsonData, err := FormatJSON(results)
+	if err != nil {
+		return fmt.Errorf("storage: format json: %w", err)
+	}
+
+	return e.writeFilesLocked(txtData, csvData, jsonData)
+}
+
+func (e *Exporter) writeFilesLocked(txtData, csvData, jsonData []byte) error {
 	files := []struct {
 		name string
 		data []byte
@@ -158,8 +200,15 @@ func sanitizeCSVField(s string) string {
 		return s
 	}
 	switch s[0] {
-	case '=', '+', '-', '@', '\t', '\r':
+	case '=', '+', '-', '@', '\t', '\r', '\n':
 		return "'" + s
+	}
+	trimmed := strings.TrimLeftFunc(s, unicode.IsSpace)
+	if trimmed != "" {
+		switch trimmed[0] {
+		case '=', '+', '-', '@':
+			return "'" + s
+		}
 	}
 	return s
 }

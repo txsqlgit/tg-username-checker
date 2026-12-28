@@ -135,7 +135,7 @@ func TestHealthIndexAndErrors(t *testing.T) {
 	var health map[string]any
 	_ = json.NewDecoder(resp.Body).Decode(&health)
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK || health["status"] != "ok" || health["state"] != "idle" || health["version"] != "1.5.0" {
+	if resp.StatusCode != http.StatusOK || health["status"] != "ok" || health["state"] != "idle" || health["version"] != "1.6.0" {
 		t.Fatalf("unexpected health: status=%d body=%+v", resp.StatusCode, health)
 	}
 
@@ -611,18 +611,214 @@ func TestProxiesFetchAndCheckTargetAliveAndTimeoutClamp(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
-	resp, err := http.Post(ts.URL+"/api/proxies/fetch", "application/json", strings.NewReader(`{"health_check":true,"limit":10,"target_alive":2,"timeout_ms":2000}`))
+	// Loopback URL in /api/proxies/fetch must be blocked by strict SSRF dialer control.
+	resp, err := http.Post(ts.URL+"/api/proxies/fetch", "application/json", strings.NewReader(`{"health_check":false}`))
 	if err != nil {
 		t.Fatalf("POST /api/proxies/fetch: %v", err)
 	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("expected 502 Bad Gateway blocking loopback proxy feed, got %d", resp.StatusCode)
+	}
+
+	// Verify target_alive early-stop through /api/proxies/check.
+	mgr.LoadCustom("http://198.51.100.1:8080\nsocks5://198.51.100.2:1080\nhttp://198.51.100.3:8080\n", "http")
+	mgr.SetMode(model.ProxyModeCustom)
+
+	resp, err = http.Post(ts.URL+"/api/proxies/check", "application/json", strings.NewReader(`{"limit":10,"target_alive":2,"timeout_ms":2000}`))
+	if err != nil {
+		t.Fatalf("POST /api/proxies/check: %v", err)
+	}
 	var out struct {
-		Fetched    int              `json:"fetched"`
 		ProxyStats model.ProxyStats `json:"proxy_stats"`
 	}
 	_ = json.NewDecoder(resp.Body).Decode(&out)
 	resp.Body.Close()
 
-	if resp.StatusCode != http.StatusOK || out.Fetched != 3 || out.ProxyStats.Alive < 2 || out.ProxyStats.TargetAlive != 2 {
-		t.Fatalf("unexpected fetch response: status=%d out=%+v", resp.StatusCode, out)
+	if resp.StatusCode != http.StatusOK || out.ProxyStats.Alive < 2 || out.ProxyStats.TargetAlive != 2 {
+		t.Fatalf("unexpected check response: status=%d out=%+v", resp.StatusCode, out)
+	}
+}
+
+func TestSecurityHeadersHostAllowlistAndCSRFProtection(t *testing.T) {
+	ts, _, _, _ := setupTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+
+	// 1. Baseline security headers on / and /api/health.
+	resp, err := http.Get(ts.URL + "/api/health")
+	if err != nil {
+		t.Fatalf("GET /api/health: %v", err)
+	}
+	resp.Body.Close()
+	if resp.Header.Get("X-Frame-Options") != "DENY" {
+		t.Fatalf("expected X-Frame-Options: DENY, got %q", resp.Header.Get("X-Frame-Options"))
+	}
+	if !strings.Contains(resp.Header.Get("Content-Security-Policy"), "frame-ancestors 'none'") {
+		t.Fatalf("expected strict CSP, got %q", resp.Header.Get("Content-Security-Policy"))
+	}
+	if resp.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("expected Cache-Control: no-store on JSON, got %q", resp.Header.Get("Cache-Control"))
+	}
+
+	// 2. DNS-rebinding Host header rejected with 403.
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/health", nil)
+	req.Host = "evil-rebind.example:8000"
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("rebind req: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for disallowed Host header, got %d", resp.StatusCode)
+	}
+
+	// 3. Cross-site CSRF POST rejected with 403.
+	csrfReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/results/clear", strings.NewReader(`{}`))
+	csrfReq.Header.Set("Content-Type", "application/json")
+	csrfReq.Header.Set("Sec-Fetch-Site", "cross-site")
+	csrfReq.Header.Set("Origin", "https://attacker.example")
+	resp, err = http.DefaultClient.Do(csrfReq)
+	if err != nil {
+		t.Fatalf("csrf req: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-site POST, got %d", resp.StatusCode)
+	}
+
+	// 4. text/plain JSON body rejected with 415 Unsupported Media Type.
+	plainReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/proxies/mode", strings.NewReader(`{"mode":"direct"}`))
+	plainReq.Header.Set("Content-Type", "text/plain")
+	resp, err = http.DefaultClient.Do(plainReq)
+	if err != nil {
+		t.Fatalf("plain req: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnsupportedMediaType {
+		t.Fatalf("expected 415 for text/plain Content-Type, got %d", resp.StatusCode)
+	}
+
+	// 5. Codespaces mode allows *.app.github.dev and relaxes frame-ancestors (omits X-Frame-Options).
+	csTrue := true
+	csSrv := New(Options{Codespaces: &csTrue})
+	rec := httptest.NewRecorder()
+	csReq := httptest.NewRequest(http.MethodGet, "http://my-space-8000.app.github.dev/api/health", nil)
+	csSrv.Handler().ServeHTTP(rec, csReq)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for codespaces host, got %d", rec.Code)
+	}
+	if rec.Header().Get("X-Frame-Options") != "" {
+		t.Fatalf("expected empty X-Frame-Options in codespaces mode, got %q", rec.Header().Get("X-Frame-Options"))
+	}
+	if !strings.Contains(rec.Header().Get("Content-Security-Policy"), "https://*.github.dev") {
+		t.Fatalf("expected codespaces CSP frame-ancestors, got %q", rec.Header().Get("Content-Security-Policy"))
+	}
+}
+
+func TestV160EndpointsRetryFailedSortedResultsExportProxiesAndPoolGuard(t *testing.T) {
+	ts, srv, store, _ := setupTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`<div class="tm-section-header-status tm-status-unavail">Unavailable</div>`))
+	})
+
+	// Seed rows with different latencies + an ERROR row for retry-failed.
+	now := time.Now().UTC().Format(time.RFC3339)
+	if err := store.UpsertBatch(context.Background(), []model.CheckResult{
+		{Username: "zslow1", Status: model.StatusTaken, LatencyMS: 900, CheckedAt: now},
+		{Username: "afast1", Status: model.StatusAvailable, LatencyMS: 120, CheckedAt: now},
+		{Username: "failme1", Status: model.StatusError, LatencyMS: 500, CheckedAt: now},
+	}); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	// 1. GET /api/results?sort=latency&dir=asc returns sorted items + db_counts/db_total.
+	resp, err := http.Get(ts.URL + "/api/results?sort=latency&dir=asc")
+	if err != nil {
+		t.Fatalf("GET sorted results: %v", err)
+	}
+	var sortedResp struct {
+		Items    []model.CheckResult   `json:"items"`
+		Total    int                   `json:"total"`
+		DBTotal  int                   `json:"db_total"`
+		DBCounts map[model.Status]int  `json:"db_counts"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&sortedResp)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || len(sortedResp.Items) != 3 || sortedResp.Items[0].Username != "afast1" || sortedResp.Items[2].Username != "zslow1" {
+		t.Fatalf("unexpected sorted results: %+v", sortedResp)
+	}
+	if sortedResp.DBTotal != 3 || sortedResp.DBCounts[model.StatusError] != 1 {
+		t.Fatalf("unexpected db_counts/db_total: %+v", sortedResp)
+	}
+
+	// 2. POST /api/scan/retry-failed re-queues failme1 and resolves it to AVAILABLE.
+	resp, err = http.Post(ts.URL+"/api/scan/retry-failed", "application/json", strings.NewReader(`{"concurrency":1,"jitter_min_ms":0,"jitter_max_ms":0,"max_retries":0}`))
+	if err != nil {
+		t.Fatalf("POST retry-failed: %v", err)
+	}
+	var retryResp struct {
+		Started bool `json:"started"`
+		Queued  int  `json:"queued"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&retryResp)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !retryResp.Started || retryResp.Queued != 1 {
+		t.Fatalf("unexpected retry-failed resp: status=%d body=%+v", resp.StatusCode, retryResp)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && srv.engineState() != model.ScanStateIdle {
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// 3. Export working proxies omits credentials & sets Cache-Control: no-store.
+	resp, err = http.Post(ts.URL+"/api/proxies/load", "application/json", strings.NewReader(`{"text":"http://203.0.113.10:8080\nsocks5://alice:supersecret@203.0.113.11:1080","default_scheme":"http"}`))
+	if err != nil {
+		t.Fatalf("load proxies: %v", err)
+	}
+	resp.Body.Close()
+
+	// Unparseable non-empty load must NOT wipe existing custom pool!
+	resp, err = http.Post(ts.URL+"/api/proxies/load", "application/json", strings.NewReader(`{"text":"127.0.0.1:8080\nnot-a-proxy","default_scheme":"http"}`))
+	if err != nil {
+		t.Fatalf("bad load proxies: %v", err)
+	}
+	var badLoad struct {
+		Parsed     int              `json:"parsed"`
+		ProxyStats model.ProxyStats `json:"proxy_stats"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&badLoad)
+	resp.Body.Close()
+	if badLoad.Parsed != 0 || badLoad.ProxyStats.Total != 2 {
+		t.Fatalf("expected existing 2 proxies preserved on invalid load, got %+v", badLoad)
+	}
+
+	resp, err = http.Post(ts.URL+"/api/proxies/check", "application/json", strings.NewReader(`{"limit":10,"timeout_ms":2000}`))
+	if err != nil {
+		t.Fatalf("check proxies: %v", err)
+	}
+	resp.Body.Close()
+
+	resp, err = http.Get(ts.URL + "/api/export/proxies.txt")
+	if err != nil {
+		t.Fatalf("export proxies.txt: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || resp.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("export proxies.txt bad status/cache: %d %q", resp.StatusCode, resp.Header.Get("Cache-Control"))
+	}
+	if strings.Contains(string(body), "supersecret") || strings.Contains(string(body), "alice") {
+		t.Fatalf("CREDENTIAL LEAK in /api/export/proxies.txt: %q", string(body))
+	}
+	if !strings.Contains(string(body), "http://203.0.113.10:8080") || resp.Header.Get("X-Omitted-Auth-Proxies") != "1" {
+		t.Fatalf("unexpected proxies.txt export: hdr=%q body=%q", resp.Header.Get("X-Omitted-Auth-Proxies"), string(body))
+	}
+
+	// 4. SSEHub Close prevents late reconnects.
+	hub := NewSSEHub()
+	hub.Close()
+	if _, _, err := hub.SubscribeSafe(); err != ErrSSEHubClosed {
+		t.Fatalf("expected ErrSSEHubClosed after Close, got %v", err)
 	}
 }

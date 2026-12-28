@@ -235,11 +235,11 @@ func TestParseResponseHrefFallbackAndDataLater(t *testing.T) {
 	queryHTML := `<table>
 		<tr class="tm-row-selectable"><td><a href="/username/foobar">foobar</a></td><td class="tm-status-avail">On auction</td></tr>
 		<tr class="tm-row-selectable"><td><a href="/username/foo/bar">foo/bar</a></td><td class="tm-status-taken">Taken</td></tr>
-		<tr class="tm-row-selectable"><td><a href="/username/foo">foo</a></td><td class="tm-status-unavail">Sold</td></tr>
+		<tr class="tm-row-selectable"><td><a href="/username/foo/">foo</a></td><td class="tm-status-unavail">Sold</td></tr>
 	</table>`
 	st, det := ParseResponse(200, "https://fragment.com/?query=foo", queryHTML, "foo", false)
 	if st != model.StatusSold || !strings.Contains(det, "Sold") {
-		t.Fatalf("href fallback foo -> (%s, %q), want SOLD", st, det)
+		t.Fatalf("href fallback foo (trailing slash) -> (%s, %q), want SOLD", st, det)
 	}
 
 	// Non-existent exact match when only prefix exists must fail closed as UNKNOWN.

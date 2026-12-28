@@ -12,9 +12,9 @@ Go backend (`modernc.org/sqlite`, zero CGo) with an embedded Russian single-page
 | `internal/generator/` | Procedural username generator (`cv`, `vc`, `mixed`) with `skipFn` |
 | `internal/proxies/` | Multi-format proxy parser (masked display, SSRF/loopback rejection), `sources.go` (curated tiered anonymous/elite proxy feeds, concurrent fetch, priority interleaving), and adaptive target-alive pool manager |
 | `internal/storage/` | Pure-Go SQLite store (WAL, `MaxOpenConns(1)`, `ClearAll`) and atomic TXT/CSV/JSON exporter |
-| `internal/scanner/` | Engine state machine (`idle`, `running`, `paused`, `stopping`), dynamic retry queue, `Rescan`, `ClearHistory` |
-| `internal/server/` | Embedded SPA, HTTP API, non-blocking SSE hub |
-| `internal/server/static/index.html` | Single-file Russian Workbench Split GUI in Antigravity Catppuccin Mocha Winter palette (vanilla JS, DOM nodes built strictly with `document.createElement` and `textContent`) |
+| `internal/scanner/` | Modular engine (`engine.go`, `queue.go`, `clients.go`, `stats_export.go`): state machine, dynamic retry queue, snapshotted proxy mode, coalesced background `exportCoordinator`, pause-adjusted ETA/RPS, `RetryFailed`, `Rescan`, `ClearHistory` |
+| `internal/server/` | Embedded SPA, CSRF (`http.CrossOriginProtection`) + Host allowlist + CSP/Clickjacking middleware, HTTP API, bounded/closable non-blocking SSE hub |
+| `internal/server/static/index.html` | Single-file Russian Workbench Split GUI in Antigravity Catppuccin Mocha Winter palette (vanilla JS, DOM nodes built strictly with `document.createElement` and `textContent`, DB-synced counters, sortable table, ETA, click-to-copy, `localStorage` prefs, Web Audio ping) |
 | `cmd/server/main.go` | Entry point (`HOST`, `PORT`, `DATA_DIR`, `EXPORT_DIR`) and graceful shutdown |
 
 ## Architecture Invariants
@@ -23,31 +23,32 @@ Go backend (`modernc.org/sqlite`, zero CGo) with an embedded Russian single-page
 - **No import cycles.** `internal/proxies` accepts `ClientFactory func(*model.ProxyEntry, time.Duration) (*http.Client, error)` instead of importing `internal/fragment`.
 - **Deadlock and race safety.**
   - Keep scanner retries in an unbounded mutex-protected slice queue (`jobQueue` with delayed `readyAt` and a wake broadcast channel). Never push retries synchronously into a bounded worker channel.
-  - Guard `HealthCheckWithTarget` (and `HealthCheckTargets`/`HealthCheck`, which delegate to it) with `m.checking` under `m.mu` (reset via `defer`) so overlapping calls return current stats instead of spawning duplicate pools. Default targets are `https://fragment.com` and `https://t.me`, probing sequentially over one reused proxied `*http.Client` and checking expected domain keywords (`fragment` / `telegram`) on real hosts to reject captive portals. Early cancellation on reaching `targetAlive` must never overwrite canceled in-flight probes as dead or checked.
+  - Guard `HealthCheckWithTarget` (and `HealthCheckTargets`/`HealthCheck`, which delegate to it) with `m.checking` under `m.mu` (reset via `defer`) so overlapping calls return current stats instead of spawning duplicate pools. Default targets are `https://fragment.com/stars/buy` and `https://t.me`, probing sequentially over one reused proxied `*http.Client` with a per-target `timeout` budget (failing fast on target 1 within the 3s TCP dial cap) and checking expected domain keywords (`fragment` / `telegram`) on real hosts to reject captive portals. Early cancellation on reaching `targetAlive` must never overwrite canceled in-flight probes as dead or checked.
   - Select on `ctx.Done()` in pause gates and retry waits so `Stop()` while paused exits cleanly.
   - Call hooks (`OnResult`, `OnStats`, `OnProxyStats`, `OnCleared`, `onProgress`), SQLite I/O, and HTTP requests outside mutexes.
   - Keep lock ordering strict: `opMu` before `mu` (`ClearHistory` holds `opMu.Lock()` and checks `e.state != ScanStateIdle` / `e.clearing`; `Rescan` holds `opMu.RLock()`).
-  - Give SSE subscribers buffered channels (256 slots) and drop events for slow readers so the engine keeps running.
-  - Open SQLite with WAL mode, `busy_timeout=5000`, `synchronous=NORMAL`, and `MaxOpenConns(1)` / `MaxIdleConns(1)`.
-- **Export consistency.** `Rescan` updates SQLite, decrements the old and increments the new in-memory session status count, and rewrites `available.txt`, `results.csv`, and `results.json`.
+  - Give SSE subscribers buffered channels (256 slots), cap concurrent subscribers (64), track `closed bool` on shutdown, and drop events for slow readers so the engine keeps running.
+  - Open SQLite with WAL mode, `busy_timeout=5000`, `synchronous=NORMAL`, `0o700` dir perms, composite sort indexes, and `MaxOpenConns(1)` / `MaxIdleConns(1)`.
+- **Export consistency.** Background `exportCoordinator` coalesces dirty writes and serializes `GetAll` + file writes inside `Exporter.WriteAllWithFetch` (flushing synchronously on `Pause`, `Stop`, `Rescan`, `ClearHistory`, and scan completion). `Rescan` reads prior SQLite status before `Upsert` so both session and DB-wide `DBCounts`/`DBTotal` stay exact.
 
 ## HTTP and SSE API Contract
 
-- `GET /`: embedded `index.html` (`X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`)
+- `GET /`: embedded `index.html` (`X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Content-Security-Policy`, `X-Frame-Options: DENY` locally / Codespaces `frame-ancestors`)
 - `GET /api/health`: `{status, version, codespaces, scanning, state}`
-- `GET /api/events`: SSE stream sending initial `snapshot`, then `result`, `stats`, `proxy_stats`, `cleared`, `log`
-- `POST /api/generate`: `{min_len, max_len, count, style, prefix, suffix, alphabet, include_digits, include_underscore, include_4char, skip_checked}` -> `{usernames, generated, skipped_checked}`
+- `GET /api/events`: SSE stream sending initial `snapshot` (with `db_total`, `db_counts`), then `result`, `stats`, `proxy_stats`, `cleared`, `log`
+- `POST /api/generate`: `{min_len, max_len, count, style, pattern, prefix, suffix, alphabet, include_digits, include_underscore, include_4char, skip_checked}` -> `{usernames, generated, skipped_checked}` (single-query `GetCheckedSet` + `GenerateContext`)
 - `POST /api/scan/start`: `{usernames_text, concurrency, jitter_min_ms, jitter_max_ms, include_4char, skip_checked, max_retries, proxy_mode}` -> `{started, queued, skipped_checked, invalid_count}`
+- `POST /api/scan/retry-failed`: re-queues `ERROR`/`RATE_LIMITED`/`UNKNOWN` rows -> `{started, queued}`
 - `POST /api/scan/pause`, `POST /api/scan/resume`, `POST /api/scan/stop`, `GET /api/scan/status`
 - `POST /api/rescan`: `{username, include_4char}` -> `CheckResult`
-- `GET /api/results?status=&q=&limit=500&offset=0`: `{items, total, stats}`
-- `POST /api/results/clear`: clears SQLite, resets session stats and exports, emits SSE `cleared` -> `{cleared, deleted, stats}` (returns `409 Conflict` while a scan is active)
-- `POST /api/proxies/load`: JSON `{text, default_scheme}` or `multipart/form-data` (`file`, `default_scheme`) -> `{parsed, rejected, duplicates, proxy_stats}`
-- `POST /api/proxies/fetch`: `{health_check, limit, target_alive, timeout_ms}` -> `{fetched, proxy_stats}`
+- `GET /api/results?status=&q=&sort=&dir=&limit=500&offset=0`: `{items, total, stats, db_total, db_counts}`
+- `POST /api/results/clear`: clears SQLite, resets session/DB stats and exports, emits SSE `cleared` -> `{cleared, deleted, stats, db_total, db_counts}` (returns `409 Conflict` while a scan is active)
+- `POST /api/proxies/load`: JSON `{text, default_scheme}` or `multipart/form-data` (`file`, `default_scheme`) -> `{parsed, rejected, duplicates, proxy_stats}` (`409` while scan/health-check active; preserves existing custom pool if non-empty input yields 0 valid proxies)
+- `POST /api/proxies/fetch`: `{health_check, limit, target_alive, timeout_ms}` -> `{fetched, proxy_stats}` (`409` while scan/health-check active)
 - `POST /api/proxies/check`: `{limit, target_alive, timeout_ms}` -> `{proxy_stats}`
-- `POST /api/proxies/mode`: `{mode}` -> `{proxy_stats}`
+- `POST /api/proxies/mode`: `{mode}` -> `{proxy_stats}` (`409` while scan/health-check active)
 - `GET /api/proxies/status`: `ProxyStats`
-- `GET /api/export/available.txt`, `GET /api/export/results.csv`, `GET /api/export/results.json`
+- `GET /api/export/available.txt`, `GET /api/export/results.csv`, `GET /api/export/results.json`, `GET /api/export/proxies.txt` (credential-free alive proxies only, `Cache-Control: no-store`)
 
 ## Fragment.com 2026 HTML Parsing Rules
 
@@ -79,8 +80,8 @@ Go backend (`modernc.org/sqlite`, zero CGo) with an embedded Russian single-page
 
 - **TLS, cookies, and Proxy Kill Switch.** Enforce `MinVersion: tls.VersionTLS12` with `InsecureSkipVerify: false`, `Jar: nil`, and forward zero auth tokens (`stel_token`, `stel_ton_token`) anywhere and zero cookies to `fragment.com/username/{u}`, `t.me`, `t.me/s/`, or `nft.fragment.com`. The sole scoped cookie exception is Stages 5–7 (`peer.go` / `oracle.go` via `doFragmentAPI`): an ephemeral, anonymous CSRF `Cookie: stel_ssid=<validated>` bootstrapped from `GET {peerBaseURL}/stars/buy` (cached per proxy in `PeerSession`, never shared across proxies, never logged/leaked) attached strictly to the non-redirecting (`ErrUseLastResponse`) `POST {peerBaseURL}/api?hash={hash}` call. Reuse the exact caller `*http.Client` across all 7 stages (`t.me/s/` and Stages 5–7 `POST` use shallow copies with `ErrUseLastResponse` sharing the same `Transport` and `killSwitchDialer`; `nft.fragment.com` and Stages 5–7 JSON responses cap reads at 64 KiB). Call `defer client.CloseIdleConnections()` after creating per-probe or fetch HTTP clients. In `internal/fragment`, wrap every proxied client (`http`/`https` `Transport.DialContext`, `socks5`/`socks5h` `forward` dialer, `socks4`/`socks4a` `forward` dialer) with `killSwitchDialer` so any dial outside the configured proxy `host:port` fails with `proxy kill-switch: blocked non-proxy dial`, and keep DNS resolution remote (HTTP `CONNECT`, SOCKS4a `0.0.0.1`, SOCKS5 `ATYP 0x03`). In `internal/scanner`, refuse direct fallback whenever `proxyMgr.Mode() != direct`: if `Next() == nil`, return a non-retryable `StatusError`, halt active scans via `markKillSwitch()`, and refuse `Rescan`. Reflect active/inactive state in `#killSwitchBadge` in `index.html`.
 - **Proxy credentials.** Keep `Raw`, `Username`, and `Password` tagged `json:"-"` on `ProxyEntry`. Expose only masked `Display` (`scheme://***@host:port` or `scheme://host:port`) in `ProxyPublic`, logs, SSE, errors, and exports.
-- **SSRF and local rejection.** Reject `localhost`, `localhost.`, loopback (`127.*`, `::1`, `::ffff:127.0.0.1`), unspecified (`0.0.0.0`, `::`), link-local unicast, multicast, and all-numeric/hex/octal IPv4 host encodings (`0x7f000001`, `0x7f.0.0.1`, `0177.0.0.1`, `2130706433`).
-- **Web and exports.** Build dynamic DOM in `index.html` exclusively with `document.createElement` and `textContent`. Cap JSON and multipart request bodies to 10 MB with `http.MaxBytesReader`. Escape SQL `LIKE` wildcards (`\`, `%`, `_`). Neutralize CSV formula prefixes (`=`, `+`, `-`, `@`, `\t`, `\r`) on all CSV string fields, including invalid `@`-prefixed usernames.
+- **SSRF and local rejection.** Enforce SSRF validation BOTH at parse time (`isDisallowedAddr`) AND at connect time (`net.Dialer.Control` inside `killSwitchDialer` and `newStrictDirectClient`). Always reject `localhost`, `localhost.`, loopback (`127.*`, `::1`, `::ffff:127.0.0.1`), unspecified (`0.0.0.0/8`, `::`), link-local (`169.254/16`, `fe80::/10`), multicast, broadcast (`255.255.255.255`), CGNAT (`100.64.0.0/10`), NAT64 (`64:ff9b::/96`), AWS IPv6 IMDS (`fd00:ec2::254`), and numeric/hex/octal IPv4 encodings. Public feeds (`PublicFeed=true`) additionally block all `IsPrivate()` (RFC1918 + `fc00::/7`).
+- **Web, CSRF, DNS rebinding, and exports.** Default `HOST` to `127.0.0.1` locally (`0.0.0.0` in Codespaces). Validate `Host` header against allowlist, wrap routes with `http.NewCrossOriginProtection()`, require `Content-Type: application/json` for JSON POSTs, send CSP + `X-Frame-Options: DENY` (Codespaces-aware) and `Cache-Control: no-store`. Build dynamic DOM in `index.html` exclusively with `document.createElement` and `textContent`. Cap JSON and multipart request bodies to 10 MB with `http.MaxBytesReader`. Escape SQL `LIKE` wildcards (`\`, `%`, `_`). Neutralize CSV formula prefixes (`=`, `+`, `-`, `@`, `\t`, `\r`, `\n`, and leading-whitespace formula prefixes) on all CSV string fields.
 
 ## Verification Commands
 

@@ -23,7 +23,18 @@ import (
 )
 
 func main() {
-	host := envOrDefault("HOST", "0.0.0.0")
+	isCodespaces := strings.EqualFold(os.Getenv("CODESPACES"), "true") ||
+		strings.TrimSpace(os.Getenv("CODESPACE_NAME")) != ""
+	defaultHost := "127.0.0.1"
+	if isCodespaces {
+		defaultHost = "0.0.0.0"
+	}
+
+	explicitHost := strings.TrimSpace(os.Getenv("HOST"))
+	host := explicitHost
+	if host == "" {
+		host = defaultHost
+	}
 	port := envOrDefault("PORT", "8000")
 	dataDir := envOrDefault("DATA_DIR", "data")
 	exportDir := envOrDefault("EXPORT_DIR", "exports")
@@ -75,12 +86,18 @@ func main() {
 		},
 	})
 
+	var allowedHosts []string
+	if explicitHost != "" && explicitHost != "0.0.0.0" && explicitHost != "::" {
+		allowedHosts = append(allowedHosts, explicitHost)
+	}
+
 	srv := server.New(server.Options{
-		Store:    store,
-		Exporter: exporter,
-		ProxyMgr: proxyMgr,
-		Engine:   engine,
-		Hub:      hub,
+		Store:        store,
+		Exporter:     exporter,
+		ProxyMgr:     proxyMgr,
+		Engine:       engine,
+		Hub:          hub,
+		AllowedHosts: allowedHosts,
 	})
 
 	addr := net.JoinHostPort(host, port)
@@ -88,6 +105,7 @@ func main() {
 		Addr:              addr,
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 
 	displayHost := host

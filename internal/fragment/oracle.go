@@ -138,5 +138,5 @@ func CheckFragmentOfferOracle(
 
 func hasNonEmptyRawJSONValue(raw json.RawMessage) bool {
 	s := strings.TrimSpace(string(raw))
-	return s != "" && s != "null" && s != `""`
+	return s != "" && s != "null" && s != `""` && s != "false"
 }

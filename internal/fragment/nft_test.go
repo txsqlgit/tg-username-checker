@@ -31,10 +31,17 @@ func TestParseFragmentNFTResponse(t *testing.T) {
 			wantSub:    "коллекционный TON NFT",
 		},
 		{
-			name:       "200 valid fragment image ref",
+			name:       "200 mismatched name with fragment image fails closed as unknown",
 			status:     200,
 			username:   "crypto",
 			body:       `{"name":"other","image":"https://nft.fragment.com/username/crypto.webp"}`,
+			wantStatus: "UNKNOWN",
+		},
+		{
+			name:       "200 empty name with fragment image ref is minted",
+			status:     200,
+			username:   "crypto",
+			body:       `{"name":"","image":"https://nft.fragment.com/username/crypto.webp"}`,
 			wantStatus: "MINTED",
 		},
 		{

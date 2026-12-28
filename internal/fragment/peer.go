@@ -28,18 +28,19 @@ var (
 
 // PeerSession caches an ephemeral anonymous Fragment CSRF session
 // (api?hash + stel_ssid cookie) scoped to a single proxy/client without
-// attaching any CookieJar or authentication tokens. Its mutex is never held
-// across network I/O.
+// attaching any CookieJar or authentication tokens. Concurrent cold starts and
+// refreshes are deduplicated via singleflight (refreshing/refreshCh), and mu is
+// never held across network I/O.
 type PeerSession struct {
-	mu        sync.Mutex
-	hash      string
-	stelSSID  string
-	fetchedAt time.Time
+	mu         sync.Mutex
+	hash       string
+	stelSSID   string
+	fetchedAt  time.Time
+	refreshing bool
+	refreshCh  chan struct{}
 }
 
-func (s *PeerSession) get() (hash, ssid string, ok bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (s *PeerSession) getLocked() (hash, ssid string, ok bool) {
 	if s.hash == "" || s.stelSSID == "" {
 		return "", "", false
 	}
@@ -52,12 +53,35 @@ func (s *PeerSession) get() (hash, ssid string, ok bool) {
 	return s.hash, s.stelSSID, true
 }
 
+func (s *PeerSession) get() (hash, ssid string, ok bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.getLocked()
+}
+
 func (s *PeerSession) set(hash, ssid string) {
 	s.mu.Lock()
 	s.hash = hash
 	s.stelSSID = ssid
 	s.fetchedAt = time.Now()
 	s.mu.Unlock()
+}
+
+// setIfEmpty populates the cached session from an opportunistic Stage 1
+// response only when no valid session is currently cached.
+func (s *PeerSession) setIfEmpty(hash, ssid string) bool {
+	if hash == "" || !reValidStelSSID.MatchString(ssid) {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, _, ok := s.getLocked(); ok {
+		return false
+	}
+	s.hash = hash
+	s.stelSSID = ssid
+	s.fetchedAt = time.Now()
+	return true
 }
 
 // invalidate clears the cached session only if it still matches (oldHash, oldSSID)
@@ -70,6 +94,56 @@ func (s *PeerSession) invalidate(oldHash, oldSSID string) {
 		s.fetchedAt = time.Time{}
 	}
 	s.mu.Unlock()
+}
+
+// acquireSession returns a valid cached (hash, ssid) or runs at most one
+// in-flight bootstrapPeerSession across all concurrent callers sharing s.
+// Waiters select on <-refreshCh / <-ctx.Done() without holding mu during I/O.
+func (s *PeerSession) acquireSession(
+	ctx context.Context,
+	client *http.Client,
+	peerBaseURL string,
+) (hash, ssid, failStage, failSummary string, httpStatus int, err error) {
+	for {
+		s.mu.Lock()
+		if h, sid, ok := s.getLocked(); ok {
+			s.mu.Unlock()
+			return h, sid, "", "", 0, nil
+		}
+		if s.refreshing {
+			ch := s.refreshCh
+			s.mu.Unlock()
+			select {
+			case <-ch:
+				continue
+			case <-ctx.Done():
+				return "", "", "", "", 0, errors.New(sanitizeError(ctx.Err()))
+			}
+		}
+		ch := make(chan struct{})
+		s.refreshing = true
+		s.refreshCh = ch
+		s.mu.Unlock()
+
+		h, sid, st, sum, code, bootErr := bootstrapPeerSession(ctx, client, peerBaseURL)
+
+		s.mu.Lock()
+		if bootErr == nil && st == "" {
+			if _, _, ok := s.getLocked(); !ok {
+				s.hash = h
+				s.stelSSID = sid
+				s.fetchedAt = time.Now()
+			} else {
+				h, sid = s.hash, s.stelSSID
+			}
+		}
+		s.refreshing = false
+		s.refreshCh = nil
+		close(ch)
+		s.mu.Unlock()
+
+		return h, sid, st, sum, code, bootErr
+	}
 }
 
 type fragmentPeerResponse struct {
@@ -201,18 +275,12 @@ func doFragmentAPI(
 	peerBaseURL = strings.TrimRight(peerBaseURL, "/")
 
 	for attempt := 0; attempt < 2; attempt++ {
-		hash, ssid, ok := sess.get()
-		if !ok {
-			var bootCode int
-			var bootStage, bootSummary string
-			hash, ssid, bootStage, bootSummary, bootCode, err = bootstrapPeerSession(ctx, client, peerBaseURL)
-			if err != nil {
-				return "", "", bootCode, err
-			}
-			if bootStage != "" {
-				return bootStage, bootSummary, bootCode, nil
-			}
-			sess.set(hash, ssid)
+		hash, ssid, bootStage, bootSummary, bootCode, bootErr := sess.acquireSession(ctx, client, peerBaseURL)
+		if bootErr != nil {
+			return "", "", bootCode, bootErr
+		}
+		if bootStage != "" {
+			return bootStage, bootSummary, bootCode, nil
 		}
 
 		stageStatus, summary, httpStatus, err = postFragmentAPIForm(ctx, client, peerBaseURL, hash, ssid, normalizedUser, form, parseFn)
@@ -232,11 +300,48 @@ func doFragmentAPI(
 	return "ERROR", "Fragment CSRF session refresh exhausted", httpStatus, nil
 }
 
+func extractValidStelSSID(cookies []*http.Cookie) string {
+	now := time.Now()
+	var ssid string
+	for _, c := range cookies {
+		if !strings.EqualFold(c.Name, "stel_ssid") {
+			continue
+		}
+		if c.MaxAge < 0 || strings.EqualFold(c.Value, "deleted") {
+			continue
+		}
+		if !c.Expires.IsZero() && c.Expires.Before(now) {
+			continue
+		}
+		if reValidStelSSID.MatchString(c.Value) {
+			ssid = c.Value
+		}
+	}
+	return ssid
+}
+
+func extractPeerSessionFromResponse(resp *http.Response, body string) (hash, ssid string) {
+	if resp != nil {
+		ssid = extractValidStelSSID(resp.Cookies())
+	}
+	if m := reFragmentAPIHash.FindStringSubmatch(body); len(m) >= 2 {
+		hash = m[1]
+	}
+	return hash, ssid
+}
+
 func bootstrapPeerSession(
 	ctx context.Context,
 	client *http.Client,
 	peerBaseURL string,
 ) (hash, ssid, failStage, failSummary string, httpStatus int, err error) {
+	// Shallow copy with ErrUseLastResponse guarantees /stars/buy cannot follow
+	// off-origin redirects (captive portal / MITM poisoning).
+	noRedir := *client
+	noRedir.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+
 	targetURL := peerBaseURL + "/stars/buy"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
@@ -244,7 +349,7 @@ func bootstrapPeerSession(
 	}
 	setBrowserHeaders(req)
 
-	resp, err := client.Do(req)
+	resp, err := noRedir.Do(req)
 	if err != nil {
 		return "", "", "", "", 0, errors.New(sanitizeError(err))
 	}
@@ -261,16 +366,7 @@ func bootstrapPeerSession(
 		return "", "", st, sum, httpStatus, nil
 	}
 
-	for _, c := range resp.Cookies() {
-		if strings.EqualFold(c.Name, "stel_ssid") && reValidStelSSID.MatchString(c.Value) {
-			ssid = c.Value
-			break
-		}
-	}
-	if m := reFragmentAPIHash.FindStringSubmatch(body); len(m) >= 2 {
-		hash = m[1]
-	}
-
+	hash, ssid = extractPeerSessionFromResponse(resp, body)
 	if hash == "" || ssid == "" {
 		return "", "", "UNKNOWN", "не удалось получить CSRF-сессию Fragment (/stars/buy)", httpStatus, nil
 	}

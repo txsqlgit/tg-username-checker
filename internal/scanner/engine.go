@@ -20,14 +20,13 @@ import (
 )
 
 const (
-	defaultConcurrency      = 3
-	maxConcurrency          = 30
-	defaultRequestTimeout   = 15 * time.Second
-	defaultRetryBaseDelay   = 1 * time.Second
-	defaultExportInterval   = 500 * time.Millisecond
-	proxyStatsEmitInterval  = 250 * time.Millisecond
-	maxBackoffShift         = 6
-	killSwitchLogMsg        = "Kill Switch сработал: активных прокси не осталось — сканирование остановлено, основной IP не использовался"
+	defaultConcurrency     = 3
+	maxConcurrency         = 30
+	defaultRequestTimeout  = 15 * time.Second
+	defaultRetryBaseDelay  = 1 * time.Second
+	proxyStatsEmitInterval = 250 * time.Millisecond
+	maxBackoffShift        = 6
+	killSwitchLogMsg       = "Kill Switch сработал: активных прокси не осталось — сканирование остановлено, основной IP не использовался"
 )
 
 var (
@@ -62,132 +61,12 @@ type Options struct {
 	Callbacks      Callbacks
 }
 
-type scanJob struct {
-	username   string
-	isFourChar bool
-	attempt    int
-	readyAt    time.Time
-}
-
-// jobQueue is an unbounded mutex-protected retry queue supporting delayed retries
-// and immediate context cancellation without bounded-channel deadlocks.
-type jobQueue struct {
-	mu       sync.Mutex
-	items    []scanJob
-	inFlight int
-	closed   bool
-	notify   chan struct{}
-}
-
-func newJobQueue(initial []scanJob) *jobQueue {
-	items := make([]scanJob, len(initial))
-	copy(items, initial)
-	return &jobQueue{
-		items:  items,
-		closed: len(items) == 0,
-		notify: make(chan struct{}),
-	}
-}
-
-func (q *jobQueue) broadcastLocked() {
-	close(q.notify)
-	q.notify = make(chan struct{})
-}
-
-func (q *jobQueue) pop(ctx context.Context) (scanJob, bool) {
-	for {
-		if ctx.Err() != nil {
-			return scanJob{}, false
-		}
-
-		q.mu.Lock()
-		if q.closed {
-			q.mu.Unlock()
-			return scanJob{}, false
-		}
-		if len(q.items) == 0 {
-			ch := q.notify
-			q.mu.Unlock()
-			select {
-			case <-ctx.Done():
-				return scanJob{}, false
-			case <-ch:
-				continue
-			}
-		}
-
-		now := time.Now()
-		bestIdx := 0
-		earliest := q.items[0].readyAt
-		for i := 1; i < len(q.items); i++ {
-			if q.items[i].readyAt.Before(earliest) {
-				earliest = q.items[i].readyAt
-				bestIdx = i
-			}
-		}
-
-		if !earliest.After(now) {
-			job := q.items[bestIdx]
-			last := len(q.items) - 1
-			q.items[bestIdx] = q.items[last]
-			q.items = q.items[:last]
-			q.inFlight++
-			q.mu.Unlock()
-			return job, true
-		}
-
-		wait := time.Until(earliest)
-		ch := q.notify
-		q.mu.Unlock()
-
-		timer := time.NewTimer(wait)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return scanJob{}, false
-		case <-ch:
-			timer.Stop()
-		case <-timer.C:
-		}
-	}
-}
-
-func (q *jobQueue) requeue(job scanJob) {
-	q.mu.Lock()
-	if q.inFlight > 0 {
-		q.inFlight--
-	}
-	if !q.closed {
-		q.items = append(q.items, job)
-	}
-	q.broadcastLocked()
-	q.mu.Unlock()
-}
-
-func (q *jobQueue) finish() {
-	q.mu.Lock()
-	if q.inFlight > 0 {
-		q.inFlight--
-	}
-	if len(q.items) == 0 && q.inFlight == 0 {
-		q.closed = true
-	}
-	q.broadcastLocked()
-	q.mu.Unlock()
-}
-
-func (q *jobQueue) shutdown() {
-	q.mu.Lock()
-	q.closed = true
-	q.broadcastLocked()
-	q.mu.Unlock()
-}
-
 // Engine coordinates concurrent Fragment.com username checks, retries, pause/resume,
-// SQLite persistence, and atomic file exports.
+// SQLite persistence, and coalesced atomic file exports.
 type Engine struct {
 	store          *storage.Store
 	exporter       *storage.Exporter
+	exportCoord    *exportCoordinator
 	proxyMgr       *proxies.Manager
 	baseURL        string
 	tmeBaseURL     string
@@ -196,28 +75,35 @@ type Engine struct {
 	clientFactory  proxies.ClientFactory
 	requestTimeout time.Duration
 	retryBaseDelay time.Duration
-	exportInterval time.Duration
 	callbacks      Callbacks
+	rescanCache    *clientCache
 
-	opMu              sync.RWMutex
-	mu                sync.Mutex
-	clearing          bool
-	state             model.ScanState
-	sessionID         string
-	startedAt         time.Time
-	finishedAt        time.Time
-	sessionStatuses   map[string]model.Status
-	stats             model.ScanStats
-	paused            bool
-	pauseCh           chan struct{}
-	cancel            context.CancelFunc
-	queue             *jobQueue
-	done              chan struct{}
-	killSwitchTripped  bool
-	lastExportAt       time.Time
-	lastProxyEmitAt    time.Time
-	lastProxyAlive     int
-	lastProxyQuarantin int
+	opMu                 sync.RWMutex
+	mu                   sync.Mutex
+	clearing             bool
+	state                model.ScanState
+	sessionID            string
+	startedAt            time.Time
+	finishedAt           time.Time
+	pausedAt             time.Time
+	pausedTotal          time.Duration
+	emaRPS               float64
+	lastRPSSampleAt      time.Time
+	lastRPSProcessed     int
+	sessionStatuses      map[string]model.Status
+	dbHydrated           bool
+	dbTotal              int
+	dbCounts             map[model.Status]int
+	stats                model.ScanStats
+	paused               bool
+	pauseCh              chan struct{}
+	cancel               context.CancelFunc
+	queue                *jobQueue
+	done                 chan struct{}
+	killSwitchTripped    bool
+	lastProxyEmitAt      time.Time
+	lastProxyAlive       int
+	lastProxyQuarantined int
 }
 
 // NewEngine constructs a scanner Engine with safe defaults.
@@ -252,10 +138,10 @@ func NewEngine(opts Options) *Engine {
 	}
 	exportInterval := opts.ExportInterval
 	if exportInterval <= 0 {
-		exportInterval = defaultExportInterval
+		exportInterval = defaultExportDebounce
 	}
 
-	return &Engine{
+	eng := &Engine{
 		store:           opts.Store,
 		exporter:        opts.Exporter,
 		proxyMgr:        opts.ProxyMgr,
@@ -266,14 +152,22 @@ func NewEngine(opts Options) *Engine {
 		clientFactory:   factory,
 		requestTimeout:  reqTimeout,
 		retryBaseDelay:  retryBase,
-		exportInterval:  exportInterval,
 		callbacks:       opts.Callbacks,
+		rescanCache:     newClientCache(factory, reqTimeout, maxCachedProxyClients),
 		state:           model.ScanStateIdle,
 		sessionStatuses: make(map[string]model.Status),
+		dbCounts:        make(map[model.Status]int),
 		stats: model.ScanStats{
 			State: model.ScanStateIdle,
 		},
 	}
+	eng.exportCoord = newExportCoordinator(opts.Store, opts.Exporter, exportInterval, func(msg string) {
+		eng.emitLog("ERROR", msg)
+	})
+	if opts.Store != nil {
+		eng.hydrateDBCounts(context.Background())
+	}
+	return eng
 }
 
 // SetTmeBaseURL overrides the t.me base URL used for Stages 2-3 cross-verification.
@@ -292,8 +186,8 @@ func (e *Engine) SetNFTBaseURL(raw string) {
 	e.mu.Unlock()
 }
 
-// SetPeerBaseURL overrides the Fragment base URL used for Stage 5 searchStarsRecipient checks.
-// Passing an empty string disables Stage 5 checks.
+// SetPeerBaseURL overrides the Fragment base URL used for Stages 5-7 Peer/Oracle checks.
+// Passing an empty string disables Stages 5-7 checks.
 func (e *Engine) SetPeerBaseURL(raw string) {
 	e.mu.Lock()
 	e.peerBaseURL = strings.TrimRight(strings.TrimSpace(raw), "/")
@@ -307,17 +201,22 @@ func (e *Engine) State() model.ScanState {
 	return e.state
 }
 
-// Stats returns a snapshot of the current scan statistics.
+// Stats returns a snapshot of the current scan statistics including hydrated DB totals.
 func (e *Engine) Stats() model.ScanStats {
+	e.mu.Lock()
+	hydrated := e.dbHydrated
+	e.mu.Unlock()
+	if !hydrated && e.store != nil {
+		e.hydrateDBCounts(context.Background())
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.snapshotStatsLocked()
 }
 
-// Start validates input, records INVALID usernames immediately, optionally skips
-// already-checked usernames from SQLite, and launches the dynamic worker pool.
-// ctx/cancel and done are initialized under the initial lock so Stop() during
-// setup always cancels and waits cleanly.
+// Start validates input, records INVALID usernames in a single batch transaction,
+// optionally skips already-checked usernames from SQLite, and launches the worker pool.
+// Proxy mode is snapshotted at Start so an active proxied scan can never downgrade to direct.
 func (e *Engine) Start(cfg model.ScanConfig) (queued, skippedChecked, invalidCount int, err error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -330,17 +229,29 @@ func (e *Engine) Start(cfg model.ScanConfig) (queued, skippedChecked, invalidCou
 	}
 	e.state = model.ScanStateRunning
 	e.paused = false
+	e.pausedAt = time.Time{}
+	e.pausedTotal = 0
+	e.emaRPS = 0
+	e.lastRPSSampleAt = time.Time{}
+	e.lastRPSProcessed = 0
 	e.pauseCh = nil
 	e.cancel = cancel
 	e.queue = nil
 	e.done = done
 	e.killSwitchTripped = false
+	e.lastProxyAlive = -1
+	e.lastProxyQuarantined = -1
+	e.lastProxyEmitAt = time.Time{}
 	e.stats.State = model.ScanStateRunning
 	e.mu.Unlock()
 
 	finishRun := func(logMsg string) {
 		cancel()
 		e.mu.Lock()
+		if e.paused && !e.pausedAt.IsZero() {
+			e.pausedTotal += time.Since(e.pausedAt)
+			e.pausedAt = time.Time{}
+		}
 		e.state = model.ScanStateIdle
 		e.finishedAt = time.Now()
 		e.paused = false
@@ -362,31 +273,210 @@ func (e *Engine) Start(cfg model.ScanConfig) (queued, skippedChecked, invalidCou
 		close(done)
 	}
 
-	concurrency := cfg.Concurrency
+	concurrency, jitterMin, jitterMax, maxRetries := normalizeStartBounds(cfg)
+
+	runProxyMode := model.ProxyModeDirect
+	if e.proxyMgr != nil {
+		if cfg.ProxyMode != "" {
+			e.proxyMgr.SetMode(cfg.ProxyMode)
+			e.emitProxyStats(e.proxyMgr.Stats())
+		}
+		runProxyMode = e.proxyMgr.Mode()
+	}
+
+	validJobs, invalidResults, skippedChecked, prepErr := e.prepareJobs(ctx, cfg)
+	if prepErr != nil {
+		if ctx.Err() != nil {
+			finishRun("Scan stopped during setup")
+			return 0, 0, 0, nil
+		}
+		e.emitLog("ERROR", fmt.Sprintf("Failed to filter checked usernames: %v", prepErr))
+		finishRun("")
+		return 0, 0, 0, prepErr
+	}
+
+	if ctx.Err() != nil {
+		finishRun("Scan stopped during setup")
+		return 0, skippedChecked, 0, nil
+	}
+
+	queued = len(validJobs)
+	invalidCount = len(invalidResults)
+	sessionID := newSessionID()
+	startedAt := time.Now()
+
+	e.mu.Lock()
+	e.sessionID = sessionID
+	e.startedAt = startedAt
+	e.finishedAt = time.Time{}
+	e.pausedAt = time.Time{}
+	e.pausedTotal = 0
+	e.emaRPS = 0
+	e.lastRPSSampleAt = startedAt
+	e.lastRPSProcessed = 0
+	e.sessionStatuses = make(map[string]model.Status, queued+invalidCount)
+	e.stats = model.ScanStats{
+		State: model.ScanStateRunning,
+		Total: queued + invalidCount,
+	}
+	initialStats := e.snapshotStatsLocked()
+	e.mu.Unlock()
+
+	e.emitStats(initialStats)
+
+	// Persist INVALID usernames in one SQLite batch transaction without hitting Fragment.
+	persistedInvalid := 0
+	if len(invalidResults) > 0 {
+		if e.store != nil {
+			if batchErr := e.store.UpsertBatch(ctx, invalidResults); batchErr != nil {
+				if ctx.Err() != nil {
+					finishRun("Scan stopped during setup")
+					return 0, skippedChecked, 0, nil
+				}
+				e.emitLog("ERROR", fmt.Sprintf("SQLite batch upsert failed for invalid usernames: %v", batchErr))
+			}
+		}
+		e.mu.Lock()
+		for _, res := range invalidResults {
+			e.recordSessionStatusLocked(res.Username, res.Status, false, "")
+		}
+		e.mu.Unlock()
+		if e.store != nil {
+			e.hydrateDBCounts(context.Background())
+		}
+		e.mu.Lock()
+		afterInvalidStats := e.snapshotStatsLocked()
+		e.mu.Unlock()
+
+		for _, res := range invalidResults {
+			e.emitResult(res)
+		}
+		e.emitStats(afterInvalidStats)
+		persistedInvalid = len(invalidResults)
+	}
+
+	if queued == 0 || ctx.Err() != nil {
+		if persistedInvalid > 0 {
+			e.exportCoord.flushNow(context.Background())
+		}
+		msg := fmt.Sprintf("Scan finished immediately: queued=0, skipped=%d, invalid=%d", skippedChecked, invalidCount)
+		if ctx.Err() != nil {
+			msg = "Scan stopped during setup"
+		}
+		finishRun(msg)
+		return 0, skippedChecked, persistedInvalid, nil
+	}
+
+	workers := concurrency
+	if queued < workers {
+		workers = queued
+	}
+
+	queue := newJobQueue(validJobs)
+
+	e.mu.Lock()
+	if ctx.Err() != nil || e.state == model.ScanStateStopping {
+		e.mu.Unlock()
+		queue.shutdown()
+		if persistedInvalid > 0 {
+			e.exportCoord.flushNow(context.Background())
+		}
+		finishRun("Scan stopped during setup")
+		return 0, skippedChecked, persistedInvalid, nil
+	}
+	e.queue = queue
+	e.mu.Unlock()
+
+	e.exportCoord.start()
+	if persistedInvalid > 0 {
+		e.exportCoord.markDirty(persistedInvalid)
+	}
+
+	e.emitLog("INFO", fmt.Sprintf("Scan started: session=%s, queued=%d, workers=%d, skipped=%d, invalid=%d, max_retries=%d, proxy_mode=%s",
+		sessionID, queued, workers, skippedChecked, invalidCount, maxRetries, runProxyMode))
+
+	clientCache := newClientCache(e.clientFactory, e.requestTimeout, 0)
+
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			e.runWorker(ctx, cancel, sessionID, runProxyMode, queue, clientCache, jitterMin, jitterMax, maxRetries)
+		}()
+	}
+
+	go func() {
+		wg.Wait()
+		clientCache.closeIdle()
+		e.exportCoord.stopAndFlush(context.Background())
+
+		st := e.Stats()
+		finishRun(fmt.Sprintf("Scan completed: session=%s, processed=%d/%d, available=%d, auction=%d, taken=%d, sold=%d",
+			sessionID, st.Processed, st.Total, st.Available, st.Auction, st.Taken, st.Sold))
+	}()
+
+	return queued, skippedChecked, invalidCount, nil
+}
+
+// RetryFailed queries SQLite for ERROR, RATE_LIMITED, and UNKNOWN usernames
+// and starts a scan to re-check them with skip_checked disabled.
+func (e *Engine) RetryFailed(ctx context.Context, cfg model.ScanConfig) (queued int, err error) {
+	if e.store == nil {
+		return 0, nil
+	}
+	failed, err := e.store.GetUsernamesByStatuses(ctx, []model.Status{
+		model.StatusError,
+		model.StatusRateLimited,
+		model.StatusUnknown,
+	})
+	if err != nil {
+		return 0, err
+	}
+	if len(failed) == 0 {
+		return 0, nil
+	}
+
+	hasFourChar := cfg.Include4Char
+	for _, u := range failed {
+		if len(u) == 4 {
+			hasFourChar = true
+			break
+		}
+	}
+
+	cfg.Usernames = failed
+	cfg.UsernamesText = ""
+	cfg.SkipChecked = false
+	cfg.Include4Char = hasFourChar
+	queued, _, _, err = e.Start(cfg)
+	return queued, err
+}
+
+func normalizeStartBounds(cfg model.ScanConfig) (concurrency, jitterMin, jitterMax, maxRetries int) {
+	concurrency = cfg.Concurrency
 	if concurrency <= 0 {
 		concurrency = defaultConcurrency
 	}
 	if concurrency > maxConcurrency {
 		concurrency = maxConcurrency
 	}
-	jitterMin := cfg.JitterMinMS
+	jitterMin = cfg.JitterMinMS
 	if jitterMin < 0 {
 		jitterMin = 0
 	}
-	jitterMax := cfg.JitterMaxMS
+	jitterMax = cfg.JitterMaxMS
 	if jitterMax < jitterMin {
 		jitterMax = jitterMin
 	}
-	maxRetries := cfg.MaxRetries
+	maxRetries = cfg.MaxRetries
 	if maxRetries < 0 {
 		maxRetries = 0
 	}
+	return concurrency, jitterMin, jitterMax, maxRetries
+}
 
-	if cfg.ProxyMode != "" && e.proxyMgr != nil {
-		e.proxyMgr.SetMode(cfg.ProxyMode)
-		e.emitProxyStats(e.proxyMgr.Stats())
-	}
-
+func (e *Engine) prepareJobs(ctx context.Context, cfg model.ScanConfig) (validJobs []scanJob, invalidResults []model.CheckResult, skippedChecked int, err error) {
 	rawParts := make([]string, 0, len(cfg.Usernames)+1)
 	rawParts = append(rawParts, cfg.Usernames...)
 	if strings.TrimSpace(cfg.UsernamesText) != "" {
@@ -394,8 +484,8 @@ func (e *Engine) Start(cfg model.ScanConfig) (queued, skippedChecked, invalidCou
 	}
 	cleaned := validator.CleanInput(strings.Join(rawParts, "\n"))
 
-	validJobs := make([]scanJob, 0, len(cleaned))
-	invalidResults := make([]model.CheckResult, 0)
+	validJobs = make([]scanJob, 0, len(cleaned))
+	invalidResults = make([]model.CheckResult, 0)
 	nowStr := time.Now().UTC().Format(time.RFC3339)
 
 	for _, u := range cleaned {
@@ -424,13 +514,7 @@ func (e *Engine) Start(cfg model.ScanConfig) (queued, skippedChecked, invalidCou
 		}
 		unchecked, skipped, filterErr := e.store.FilterUnchecked(ctx, names)
 		if filterErr != nil {
-			if ctx.Err() != nil {
-				finishRun("Scan stopped during setup")
-				return 0, 0, 0, nil
-			}
-			e.emitLog("ERROR", fmt.Sprintf("Failed to filter checked usernames: %v", filterErr))
-			finishRun("")
-			return 0, 0, 0, filterErr
+			return nil, nil, 0, filterErr
 		}
 		skippedChecked = skipped
 		filtered := make([]scanJob, 0, len(unchecked))
@@ -441,103 +525,7 @@ func (e *Engine) Start(cfg model.ScanConfig) (queued, skippedChecked, invalidCou
 		}
 		validJobs = filtered
 	}
-
-	if ctx.Err() != nil {
-		finishRun("Scan stopped during setup")
-		return 0, skippedChecked, 0, nil
-	}
-
-	queued = len(validJobs)
-	invalidCount = len(invalidResults)
-	sessionID := newSessionID()
-	startedAt := time.Now()
-
-	e.mu.Lock()
-	e.sessionID = sessionID
-	e.startedAt = startedAt
-	e.finishedAt = time.Time{}
-	e.sessionStatuses = make(map[string]model.Status, queued+invalidCount)
-	e.stats = model.ScanStats{
-		State: model.ScanStateRunning,
-		Total: queued + invalidCount,
-	}
-	e.lastExportAt = time.Time{}
-	initialStats := e.snapshotStatsLocked()
-	e.mu.Unlock()
-
-	e.emitStats(initialStats)
-
-	// Persist and emit INVALID usernames immediately without hitting Fragment.
-	persistedInvalid := 0
-	for _, res := range invalidResults {
-		if ctx.Err() != nil {
-			if persistedInvalid > 0 {
-				e.flushExports(context.Background())
-			}
-			finishRun("Scan stopped during setup")
-			return 0, skippedChecked, persistedInvalid, nil
-		}
-		e.finalizeResult(res, sessionID, false)
-		persistedInvalid++
-	}
-
-	if queued == 0 || ctx.Err() != nil {
-		if persistedInvalid > 0 {
-			e.flushExports(context.Background())
-		}
-		msg := fmt.Sprintf("Scan finished immediately: queued=0, skipped=%d, invalid=%d", skippedChecked, invalidCount)
-		if ctx.Err() != nil {
-			msg = "Scan stopped during setup"
-		}
-		finishRun(msg)
-		return 0, skippedChecked, persistedInvalid, nil
-	}
-
-	workers := concurrency
-	if queued < workers {
-		workers = queued
-	}
-
-	queue := newJobQueue(validJobs)
-
-	e.mu.Lock()
-	if ctx.Err() != nil || e.state == model.ScanStateStopping {
-		e.mu.Unlock()
-		queue.shutdown()
-		if persistedInvalid > 0 {
-			e.flushExports(context.Background())
-		}
-		finishRun("Scan stopped during setup")
-		return 0, skippedChecked, persistedInvalid, nil
-	}
-	e.queue = queue
-	e.mu.Unlock()
-
-	e.emitLog("INFO", fmt.Sprintf("Scan started: session=%s, queued=%d, workers=%d, skipped=%d, invalid=%d, max_retries=%d",
-		sessionID, queued, workers, skippedChecked, invalidCount, maxRetries))
-
-	clientCache := newClientCache(e.clientFactory, e.requestTimeout)
-
-	var wg sync.WaitGroup
-	for i := 0; i < workers; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			e.runWorker(ctx, cancel, sessionID, queue, clientCache, jitterMin, jitterMax, maxRetries)
-		}()
-	}
-
-	go func() {
-		wg.Wait()
-		clientCache.closeIdle()
-		e.flushExports(context.Background())
-
-		st := e.Stats()
-		finishRun(fmt.Sprintf("Scan completed: session=%s, processed=%d/%d, available=%d, auction=%d, taken=%d, sold=%d",
-			sessionID, st.Processed, st.Total, st.Available, st.Auction, st.Taken, st.Sold))
-	}()
-
-	return queued, skippedChecked, invalidCount, nil
+	return validJobs, invalidResults, skippedChecked, nil
 }
 
 // Pause halts workers before new requests and flushes exports to disk.
@@ -550,18 +538,19 @@ func (e *Engine) Pause() model.ScanState {
 	}
 	e.state = model.ScanStatePaused
 	e.paused = true
+	e.pausedAt = time.Now()
 	e.pauseCh = make(chan struct{})
 	e.stats.State = model.ScanStatePaused
 	stats := e.snapshotStatsLocked()
 	e.mu.Unlock()
 
-	e.flushExports(context.Background())
+	e.exportCoord.flushNow(context.Background())
 	e.emitStats(stats)
 	e.emitLog("INFO", "Scan paused")
 	return model.ScanStatePaused
 }
 
-// Resume wakes paused workers and continues scanning.
+// Resume wakes paused workers and continues scanning without distorting elapsed/RPS.
 func (e *Engine) Resume() model.ScanState {
 	e.mu.Lock()
 	if e.state != model.ScanStatePaused {
@@ -569,6 +558,12 @@ func (e *Engine) Resume() model.ScanState {
 		e.mu.Unlock()
 		return state
 	}
+	if !e.pausedAt.IsZero() {
+		e.pausedTotal += time.Since(e.pausedAt)
+		e.pausedAt = time.Time{}
+	}
+	e.lastRPSSampleAt = time.Now()
+	e.lastRPSProcessed = e.stats.Processed
 	e.state = model.ScanStateRunning
 	e.paused = false
 	if e.pauseCh != nil {
@@ -596,6 +591,10 @@ func (e *Engine) Stop() model.ScanState {
 		e.state = model.ScanStateStopping
 		e.stats.State = model.ScanStateStopping
 	}
+	if e.paused && !e.pausedAt.IsZero() {
+		e.pausedTotal += time.Since(e.pausedAt)
+		e.pausedAt = time.Time{}
+	}
 	e.paused = false
 	if e.pauseCh != nil {
 		close(e.pauseCh)
@@ -619,6 +618,7 @@ func (e *Engine) Stop() model.ScanState {
 	if done != nil {
 		<-done
 	}
+	e.rescanCache.closeIdle()
 	return model.ScanStateIdle
 }
 
@@ -652,13 +652,25 @@ func (e *Engine) ClearHistory(ctx context.Context) (int64, error) {
 		}
 	}
 
+	e.rescanCache.closeIdle()
+
 	e.mu.Lock()
 	e.sessionID = ""
 	e.startedAt = time.Time{}
 	e.finishedAt = time.Time{}
-	e.lastExportAt = time.Time{}
+	e.pausedAt = time.Time{}
+	e.pausedTotal = 0
+	e.emaRPS = 0
+	e.lastRPSSampleAt = time.Time{}
+	e.lastRPSProcessed = 0
 	e.killSwitchTripped = false
+	e.lastProxyAlive = -1
+	e.lastProxyQuarantined = -1
+	e.lastProxyEmitAt = time.Time{}
 	e.sessionStatuses = make(map[string]model.Status)
+	e.dbCounts = make(map[model.Status]int)
+	e.dbTotal = 0
+	e.dbHydrated = true
 	e.stats = model.ScanStats{State: model.ScanStateIdle}
 	stats := e.snapshotStatsLocked()
 	e.mu.Unlock()
@@ -678,8 +690,8 @@ func (e *Engine) ClearHistory(ctx context.Context) (int64, error) {
 	return deleted, nil
 }
 
-// Rescan immediately re-checks a single username, updates SQLite and in-memory
-// session stats, refreshes all export files, and emits live events.
+// Rescan immediately re-checks a single username, updates SQLite and both session
+// and DB-wide status counts accurately, refreshes export files, and emits live events.
 func (e *Engine) Rescan(ctx context.Context, username string, include4Char bool) (model.CheckResult, error) {
 	e.opMu.RLock()
 	defer e.opMu.RUnlock()
@@ -705,7 +717,7 @@ func (e *Engine) Rescan(ctx context.Context, username string, include4Char bool)
 		}
 	} else {
 		var killSwitch bool
-		res, _, killSwitch = e.executeCheck(ctx, vr.Username, vr.IsFourChar, nil)
+		res, _, killSwitch, _ = e.executeCheck(ctx, vr.Username, vr.IsFourChar, "", "", e.rescanCache)
 		if killSwitch {
 			e.emitLog("ERROR", res.Details)
 		}
@@ -717,14 +729,17 @@ func (e *Engine) Rescan(ctx context.Context, username string, include4Char bool)
 }
 
 // executeCheck performs one username lookup enforcing the configured proxy mode.
-// When proxy mode is not "direct" and no active proxy is available, it trips the
-// Kill Switch and returns a non-retryable StatusError without ever dialing direct.
+// When modeOverride is non-empty (snapshotted at Start), it prevents mid-scan downgrades
+// to direct mode. When no active proxy is available in non-direct mode, it trips the
+// Kill Switch without ever dialing direct.
 func (e *Engine) executeCheck(
 	ctx context.Context,
 	username string,
 	isFourChar bool,
+	modeOverride model.ProxyMode,
+	excludeProxyKey string,
 	cache *clientCache,
-) (res model.CheckResult, retryable bool, killSwitch bool) {
+) (res model.CheckResult, retryable bool, killSwitch bool, usedProxyKey string) {
 	var (
 		mode       = model.ProxyModeDirect
 		proxyEntry *model.ProxyEntry
@@ -732,9 +747,12 @@ func (e *Engine) executeCheck(
 		proxyDisp  string
 	)
 	if e.proxyMgr != nil {
-		mode = e.proxyMgr.Mode()
+		mode = modeOverride
+		if mode == "" {
+			mode = e.proxyMgr.Mode()
+		}
 		if mode != model.ProxyModeDirect {
-			proxyEntry = e.proxyMgr.Next()
+			proxyEntry = e.proxyMgr.NextExcluding(excludeProxyKey)
 			if proxyEntry == nil {
 				return model.CheckResult{
 					Username:   username,
@@ -742,7 +760,7 @@ func (e *Engine) executeCheck(
 					Details:    fmt.Sprintf("Kill Switch: нет живых прокси в режиме %s — прямой IP заблокирован", mode),
 					IsFourChar: isFourChar,
 					CheckedAt:  time.Now().UTC().Format(time.RFC3339),
-				}, false, true
+				}, false, true, ""
 			}
 			proxyKey = proxies.EntryKey(proxyEntry)
 			proxyDisp = proxyEntry.Display
@@ -789,13 +807,20 @@ func (e *Engine) executeCheck(
 		if retryable {
 			hardBan := res.Status == model.StatusRateLimited || res.Status == model.StatusBlocked
 			e.proxyMgr.ReportFailure(proxyKey, hardBan)
+			if cache != nil && hardBan {
+				cache.evict(proxyKey)
+			}
 		} else {
-			e.proxyMgr.ReportSuccess(proxyKey, res.LatencyMS)
+			reportLatency := res.Stage1LatencyMS
+			if reportLatency <= 0 {
+				reportLatency = res.LatencyMS
+			}
+			e.proxyMgr.ReportSuccess(proxyKey, reportLatency)
 		}
 		e.maybeEmitProxyStats(e.proxyMgr.Stats())
 	}
 
-	return res, retryable, false
+	return res, retryable, false, proxyKey
 }
 
 func (e *Engine) markKillSwitch() bool {
@@ -812,6 +837,7 @@ func (e *Engine) runWorker(
 	ctx context.Context,
 	cancel context.CancelFunc,
 	sessionID string,
+	proxyMode model.ProxyMode,
 	queue *jobQueue,
 	cache *clientCache,
 	jitterMinMS int,
@@ -847,7 +873,7 @@ func (e *Engine) runWorker(
 		}
 		first = false
 
-		res, retryable, killSwitch := e.executeCheck(ctx, job.username, job.isFourChar, cache)
+		res, retryable, killSwitch, usedProxyKey := e.executeCheck(ctx, job.username, job.isFourChar, proxyMode, job.lastProxyKey, cache)
 		if ctx.Err() != nil {
 			queue.finish()
 			return
@@ -864,14 +890,15 @@ func (e *Engine) runWorker(
 		}
 
 		if retryable && job.attempt < maxRetries && ctx.Err() == nil {
-			backoff := e.computeRetryDelay(job.attempt, jitterMinMS, jitterMaxMS)
+			backoff := e.computeRetryDelay(job.attempt, res.Status, jitterMinMS, jitterMaxMS)
 			e.emitLog("WARN", fmt.Sprintf("Retry %d/%d for @%s after %s (wait %s)",
 				job.attempt+1, maxRetries, job.username, res.Status, backoff.Round(time.Millisecond)))
 			queue.requeue(scanJob{
-				username:   job.username,
-				isFourChar: job.isFourChar,
-				attempt:    job.attempt + 1,
-				readyAt:    time.Now().Add(backoff),
+				username:     job.username,
+				isFourChar:   job.isFourChar,
+				attempt:      job.attempt + 1,
+				lastProxyKey: usedProxyKey,
+				readyAt:      time.Now().Add(backoff),
 			})
 			continue
 		}
@@ -882,116 +909,33 @@ func (e *Engine) runWorker(
 }
 
 func (e *Engine) finalizeResult(res model.CheckResult, sessionID string, forceExport bool) {
+	var (
+		hadPrevInDB  bool
+		prevDBStatus model.Status
+	)
 	if e.store != nil {
+		if existing, err := e.store.GetByUsername(context.Background(), res.Username); err == nil && existing != nil {
+			hadPrevInDB = true
+			prevDBStatus = existing.Status
+		}
 		if err := e.store.Upsert(context.Background(), res, sessionID); err != nil {
 			e.emitLog("ERROR", fmt.Sprintf("SQLite upsert failed for @%s: %v", res.Username, err))
 		}
 	}
 
 	e.mu.Lock()
-	e.recordSessionStatusLocked(res.Username, res.Status)
+	e.recordSessionStatusLocked(res.Username, res.Status, hadPrevInDB, prevDBStatus)
 	stats := e.snapshotStatsLocked()
-	shouldExport := forceExport
-	if !shouldExport && e.exporter != nil && time.Since(e.lastExportAt) >= e.exportInterval {
-		e.lastExportAt = time.Now()
-		shouldExport = true
-	}
 	e.mu.Unlock()
 
-	if shouldExport {
-		e.flushExports(context.Background())
+	if forceExport {
+		e.exportCoord.flushNow(context.Background())
+	} else {
+		e.exportCoord.markDirty(1)
 	}
 
 	e.emitResult(res)
 	e.emitStats(stats)
-}
-
-func (e *Engine) flushExports(ctx context.Context) {
-	if e.exporter == nil || e.store == nil {
-		return
-	}
-	all, err := e.store.GetAll(ctx)
-	if err != nil {
-		e.emitLog("ERROR", fmt.Sprintf("Failed to load results for export: %v", err))
-		return
-	}
-	if err := e.exporter.WriteAll(all); err != nil {
-		e.emitLog("ERROR", fmt.Sprintf("Failed to write exports: %v", err))
-		return
-	}
-	e.mu.Lock()
-	e.lastExportAt = time.Now()
-	e.mu.Unlock()
-}
-
-func (e *Engine) recordSessionStatusLocked(username string, newStatus model.Status) {
-	key := strings.ToLower(strings.TrimSpace(username))
-	if key == "" {
-		return
-	}
-	if oldStatus, exists := e.sessionStatuses[key]; exists {
-		if oldStatus == newStatus {
-			return
-		}
-		e.adjustStatusCountLocked(oldStatus, -1)
-		e.adjustStatusCountLocked(newStatus, 1)
-		e.sessionStatuses[key] = newStatus
-		return
-	}
-
-	e.sessionStatuses[key] = newStatus
-	e.adjustStatusCountLocked(newStatus, 1)
-	e.stats.Processed++
-	if e.stats.Processed > e.stats.Total {
-		e.stats.Total = e.stats.Processed
-	}
-}
-
-func (e *Engine) adjustStatusCountLocked(status model.Status, delta int) {
-	switch status {
-	case model.StatusAvailable:
-		e.stats.Available += delta
-	case model.StatusAuction:
-		e.stats.Auction += delta
-	case model.StatusTaken:
-		e.stats.Taken += delta
-	case model.StatusSold:
-		e.stats.Sold += delta
-	case model.StatusRateLimited:
-		e.stats.RateLimited += delta
-	case model.StatusBlocked:
-		e.stats.Blocked += delta
-	case model.StatusInvalid:
-		e.stats.Invalid += delta
-	case model.StatusError:
-		e.stats.Error += delta
-	default:
-		e.stats.Unknown += delta
-	}
-}
-
-func (e *Engine) snapshotStatsLocked() model.ScanStats {
-	s := e.stats
-	s.State = e.state
-	if !e.startedAt.IsZero() {
-		end := time.Now()
-		if !e.finishedAt.IsZero() {
-			end = e.finishedAt
-		}
-		elapsed := end.Sub(e.startedAt)
-		if elapsed < 0 {
-			elapsed = 0
-		}
-		if s.Processed > 0 {
-			s.ElapsedMS = elapsed.Milliseconds()
-			if elapsed > 0 {
-				s.RPS = float64(s.Processed) / elapsed.Seconds()
-			}
-		} else if e.state != model.ScanStateIdle {
-			s.ElapsedMS = elapsed.Milliseconds()
-		}
-	}
-	return s
 }
 
 func (e *Engine) waitIfPaused(ctx context.Context) bool {
@@ -1015,12 +959,15 @@ func (e *Engine) waitIfPaused(ctx context.Context) bool {
 	}
 }
 
-func (e *Engine) computeRetryDelay(attempt, jitterMinMS, jitterMaxMS int) time.Duration {
+func (e *Engine) computeRetryDelay(attempt int, status model.Status, jitterMinMS, jitterMaxMS int) time.Duration {
 	shift := attempt
 	if shift > maxBackoffShift {
 		shift = maxBackoffShift
 	}
 	base := e.retryBaseDelay * time.Duration(1<<shift)
+	if status == model.StatusRateLimited {
+		base = base + base/2
+	}
 	if jitterMaxMS > 0 {
 		return base + randomDurationMS(jitterMinMS, jitterMaxMS)
 	}
@@ -1047,26 +994,29 @@ func (e *Engine) emitResult(res model.CheckResult) {
 		e.callbacks.OnResult(res)
 	}
 }
+
 func (e *Engine) emitStats(stats model.ScanStats) {
 	if e.callbacks.OnStats != nil {
 		e.callbacks.OnStats(stats)
 	}
 }
+
 func (e *Engine) emitProxyStats(stats model.ProxyStats) {
 	if e.callbacks.OnProxyStats != nil {
 		e.callbacks.OnProxyStats(stats)
 	}
 }
+
 func (e *Engine) maybeEmitProxyStats(stats model.ProxyStats) {
 	if e.callbacks.OnProxyStats == nil {
 		return
 	}
 	e.mu.Lock()
-	changed := stats.Alive != e.lastProxyAlive || stats.Quarantined != e.lastProxyQuarantin
+	changed := stats.Alive != e.lastProxyAlive || stats.Quarantined != e.lastProxyQuarantined
 	due := e.lastProxyEmitAt.IsZero() || time.Since(e.lastProxyEmitAt) >= proxyStatsEmitInterval
 	if changed || due {
 		e.lastProxyAlive = stats.Alive
-		e.lastProxyQuarantin = stats.Quarantined
+		e.lastProxyQuarantined = stats.Quarantined
 		e.lastProxyEmitAt = time.Now()
 		e.mu.Unlock()
 		e.callbacks.OnProxyStats(stats)
@@ -1074,70 +1024,10 @@ func (e *Engine) maybeEmitProxyStats(stats model.ProxyStats) {
 	}
 	e.mu.Unlock()
 }
+
 func (e *Engine) emitLog(level, msg string) {
 	if e.callbacks.OnLog != nil {
 		e.callbacks.OnLog(model.LogEntry{TS: time.Now().UTC().Format(time.RFC3339), Level: level, Msg: msg})
-	}
-}
-
-type cachedClient struct {
-	client   *http.Client
-	peerSess *fragment.PeerSession
-}
-
-type clientCache struct {
-	mu      sync.Mutex
-	factory proxies.ClientFactory
-	timeout time.Duration
-	direct  *cachedClient
-	byProxy map[string]*cachedClient
-}
-
-func newClientCache(factory proxies.ClientFactory, timeout time.Duration) *clientCache {
-	return &clientCache{
-		factory: factory,
-		timeout: timeout,
-		byProxy: make(map[string]*cachedClient),
-	}
-}
-
-func (c *clientCache) get(proxyEntry *model.ProxyEntry) (*http.Client, *fragment.PeerSession, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if proxyEntry == nil {
-		if c.direct != nil {
-			return c.direct.client, c.direct.peerSess, nil
-		}
-		client, err := c.factory(nil, c.timeout)
-		if err != nil {
-			return nil, nil, err
-		}
-		c.direct = &cachedClient{client: client, peerSess: &fragment.PeerSession{}}
-		return c.direct.client, c.direct.peerSess, nil
-	}
-
-	key := proxies.EntryKey(proxyEntry)
-	if existing, ok := c.byProxy[key]; ok {
-		return existing.client, existing.peerSess, nil
-	}
-	client, err := c.factory(proxyEntry, c.timeout)
-	if err != nil {
-		return nil, nil, err
-	}
-	cc := &cachedClient{client: client, peerSess: &fragment.PeerSession{}}
-	c.byProxy[key] = cc
-	return cc.client, cc.peerSess, nil
-}
-
-func (c *clientCache) closeIdle() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.direct != nil {
-		c.direct.client.CloseIdleConnections()
-	}
-	for _, cc := range c.byProxy {
-		cc.client.CloseIdleConnections()
 	}
 }
 

@@ -3,13 +3,19 @@ package proxies
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
+	"math"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/k3bit/tg-username-checker/internal/model"
@@ -24,22 +30,49 @@ const (
 	maxHealthCheckLimit          = 20000
 	maxTargetAlive               = 300
 	defaultHealthCheckTime       = 5 * time.Second
+	defaultDialTimeout           = 3 * time.Second
+	defaultTLSHandshakeTimeout   = 5 * time.Second
+	defaultResponseHeaderTimeout = 10 * time.Second
+	maxFetchRedirects            = 5
 	healthCheckWorkers           = 280
 	defaultFetchTimeout          = 15 * time.Second
 	maxFetchBodyBytes            = 5 << 20 // 5 MB per list
 	maxHealthCheckBodyBytes      = 512 << 10
 	quarantineHardBanThreshold   = 2
 	quarantineTransientThreshold = 3
+	ewmaAlpha                    = 0.25
 	maxSampleSize                = 60
 	progressEmitInterval         = 150 * time.Millisecond
 	defaultBrowserUserAgent      = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 
+// ErrHealthCheckInProgress is returned when a pool mutation or fetch is
+// attempted while a health check is actively running.
+var ErrHealthCheckInProgress = errors.New("proxy health check already in progress")
+
 // DefaultHealthCheckURLs lists the default dual-target health check URLs.
+// Uses /stars/buy (~37 KiB raw / 5.9 KiB gzip) instead of the 805 KiB homepage
+// so probes finish quickly without truncating keep-alive bodies.
 var DefaultHealthCheckURLs = []string{
-	"https://fragment.com",
+	"https://fragment.com/stars/buy",
 	"https://t.me",
 }
+
+var (
+	transientCooldownSchedule = []time.Duration{
+		2 * time.Minute,
+		4 * time.Minute,
+		8 * time.Minute,
+		16 * time.Minute,
+		30 * time.Minute,
+	}
+	hardBanCooldownSchedule = []time.Duration{
+		10 * time.Minute,
+		20 * time.Minute,
+		30 * time.Minute,
+		60 * time.Minute,
+	}
+)
 
 var cloudflareMarkers = []string{
 	"cf-browser-verification",
@@ -53,28 +86,45 @@ var cloudflareMarkers = []string{
 // Decoupling via this function avoids an import cycle with internal/fragment.
 type ClientFactory func(proxy *model.ProxyEntry, timeout time.Duration) (*http.Client, error)
 
+type poolItem struct {
+	entry            model.ProxyEntry
+	ewmaLatencyMS    float64
+	currentWeight    int
+	quarantinedUntil time.Time
+	cooldownCount    int
+	lastThreshold    int
+}
+
 type proxyPool struct {
-	entries        []model.ProxyEntry
+	items          []poolItem
 	index          map[string]int
-	cursor         int
 	hasHealthCheck bool
 	targetAlive    int
+
+	checking   bool
+	checked    int
+	checkTotal int
 }
 
 func newProxyPool(entries []model.ProxyEntry) *proxyPool {
 	p := &proxyPool{
-		entries: make([]model.ProxyEntry, len(entries)),
-		index:   make(map[string]int, len(entries)),
+		items: make([]poolItem, len(entries)),
+		index: make(map[string]int, len(entries)),
 	}
-	copy(p.entries, entries)
+	for i, e := range entries {
+		p.items[i] = poolItem{
+			entry:         e,
+			ewmaLatencyMS: float64(e.LatencyMS),
+		}
+	}
 	p.rebuildIndex()
 	return p
 }
 
 func (p *proxyPool) rebuildIndex() {
-	p.index = make(map[string]int, len(p.entries))
-	for i := range p.entries {
-		p.index[EntryKey(&p.entries[i])] = i
+	p.index = make(map[string]int, len(p.items))
+	for i := range p.items {
+		p.index[EntryKey(&p.items[i].entry)] = i
 	}
 }
 
@@ -82,8 +132,8 @@ func (p *proxyPool) find(displayOrKey string) (int, bool) {
 	if idx, ok := p.index[displayOrKey]; ok {
 		return idx, true
 	}
-	for i := range p.entries {
-		if p.entries[i].Display == displayOrKey {
+	for i := range p.items {
+		if p.items[i].entry.Display == displayOrKey {
 			return i, true
 		}
 	}
@@ -91,7 +141,8 @@ func (p *proxyPool) find(displayOrKey string) (int, bool) {
 }
 
 // Manager manages separate custom and GitHub proxy pools, mode switching,
-// pre-flight health checks, smart rotation, and automatic quarantine.
+// pre-flight health checks, EWMA smooth weighted round-robin rotation,
+// timed quarantine with half-open auto-recovery, and safe credential-free export.
 type Manager struct {
 	mu      sync.RWMutex
 	mode    model.ProxyMode
@@ -99,9 +150,11 @@ type Manager struct {
 	github  *proxyPool
 	factory ClientFactory
 
-	checking   bool
-	checked    int
-	checkTotal int
+	// Test seams (defaulted in NewManager; never exposed externally).
+	now         func() time.Time
+	fetchClient func(timeout time.Duration) *http.Client
+
+	checking bool
 }
 
 // NewManager creates a proxy manager in direct mode.
@@ -110,17 +163,36 @@ func NewManager(factory ClientFactory) *Manager {
 		factory = defaultHTTPClientFactory
 	}
 	return &Manager{
-		mode:    model.ProxyModeDirect,
-		custom:  newProxyPool(nil),
-		github:  newProxyPool(nil),
-		factory: factory,
+		mode:        model.ProxyModeDirect,
+		custom:      newProxyPool(nil),
+		github:      newProxyPool(nil),
+		factory:     factory,
+		now:         time.Now,
+		fetchClient: newStrictDirectClient,
 	}
 }
 
+func (m *Manager) nowTime() time.Time {
+	if m.now != nil {
+		return m.now()
+	}
+	return time.Now()
+}
+
+// IsChecking reports whether a health check is currently running.
+func (m *Manager) IsChecking() bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.checking
+}
+
 // SetMode switches the active proxy mode while preserving loaded pools.
+// It is ignored while a health check is actively running to prevent mid-check pool swaps.
 func (m *Manager) SetMode(mode model.ProxyMode) {
 	m.mu.Lock()
-	m.mode = mode.Normalize()
+	if !m.checking {
+		m.mode = mode.Normalize()
+	}
 	m.mu.Unlock()
 }
 
@@ -132,10 +204,15 @@ func (m *Manager) Mode() model.ProxyMode {
 }
 
 // LoadCustom parses and replaces the custom proxy pool without affecting the GitHub pool.
+// If a health check is actively running, the pool is left untouched and (0, 0, 0) is returned.
 func (m *Manager) LoadCustom(raw, defaultScheme string) (parsed, rejected, duplicates int) {
 	entries, rejected, duplicates := ParseList(raw, defaultScheme)
 
 	m.mu.Lock()
+	if m.checking {
+		m.mu.Unlock()
+		return 0, 0, 0
+	}
 	m.custom = newProxyPool(entries)
 	m.mu.Unlock()
 
@@ -173,9 +250,9 @@ func (m *Manager) HealthCheckTargets(
 }
 
 // HealthCheckWithTarget probes up to limit proxies sequentially across all
-// targetURLs. When targetAlive > 0, probing stops early via context cancellation
-// as soon as targetAlive proxies pass all targets, so dead tail sockets abort
-// promptly without overwriting unchecked entries.
+// targetURLs under a single shared timeout budget per proxy. When targetAlive > 0,
+// probing stops early via context cancellation as soon as targetAlive proxies pass
+// all targets, so dead tail sockets abort promptly without overwriting unchecked entries.
 func (m *Manager) HealthCheckWithTarget(
 	ctx context.Context,
 	targetURLs []string,
@@ -208,32 +285,36 @@ func (m *Manager) HealthCheckWithTarget(
 		return stats
 	}
 	pool := m.activePoolLocked()
-	if pool == nil || len(pool.entries) == 0 {
+	if pool == nil || len(pool.items) == 0 {
 		stats := m.statsLocked()
 		m.mu.Unlock()
 		return stats
 	}
 
-	checkCount := len(pool.entries)
+	checkCount := len(pool.items)
 	if checkCount > limit {
 		checkCount = limit
 	}
 	targets := make([]model.ProxyEntry, checkCount)
-	copy(targets, pool.entries[:checkCount])
+	for i := 0; i < checkCount; i++ {
+		targets[i] = pool.items[i].entry
+	}
 
 	m.checking = true
-	m.checked = 0
-	m.checkTotal = checkCount
+	pool.checking = true
+	pool.checked = 0
+	pool.checkTotal = checkCount
 	pool.targetAlive = targetAlive
 	initialStats := m.statsLocked()
 	factory := m.factory
 	m.mu.Unlock()
 
 	var (
-		completed  int
-		aliveFound int
-		finalStats model.ProxyStats
-		finalized  bool
+		completed     int
+		aliveFound    int
+		targetReached bool
+		finalStats    model.ProxyStats
+		finalized     bool
 	)
 	defer func() {
 		if finalized {
@@ -241,10 +322,11 @@ func (m *Manager) HealthCheckWithTarget(
 		}
 		m.mu.Lock()
 		if completed > 0 {
-			sortPoolEntries(pool)
+			sortPoolItems(pool)
 			pool.hasHealthCheck = true
-			pool.cursor = 0
+			resetPoolWeights(pool)
 		}
+		pool.checking = false
 		m.checking = false
 		m.mu.Unlock()
 	}()
@@ -289,38 +371,46 @@ func (m *Manager) HealthCheckWithTarget(
 
 				key := EntryKey(&entry)
 				var (
-					shouldEmit    bool
-					progressStats model.ProxyStats
-					reachedTarget bool
+					shouldEmit     bool
+					progressStats  model.ProxyStats
+					reachedNow     bool
 				)
 
 				m.mu.Lock()
 				if idx, ok := pool.find(key); ok {
-					e := &pool.entries[idx]
+					item := &pool.items[idx]
+					e := &item.entry
 					if alive {
 						e.Alive = true
 						e.Quarantined = false
 						e.FailStreak = 0
 						e.LatencyMS = latencyMS
+						item.ewmaLatencyMS = float64(latencyMS)
+						item.quarantinedUntil = time.Time{}
+						item.cooldownCount = 0
+						item.lastThreshold = 0
+						item.currentWeight = 0
 						aliveFound++
-						if targetAlive > 0 && aliveFound >= targetAlive {
-							reachedTarget = true
+						if targetAlive > 0 && !targetReached && aliveFound >= targetAlive {
+							targetReached = true
+							reachedNow = true
 						}
 					} else {
 						e.Alive = false
-						e.LatencyMS = latencyMS
+						// Do not overwrite e.LatencyMS on failed probes so dead
+						// rows do not appear artificially fast in the UI sample.
 					}
 				}
-				m.checked++
+				pool.checked++
 				completed++
-				if onProgress != nil && (reachedTarget || lastEmitAt.IsZero() || time.Since(lastEmitAt) >= progressEmitInterval) {
+				if onProgress != nil && (reachedNow || lastEmitAt.IsZero() || time.Since(lastEmitAt) >= progressEmitInterval) {
 					lastEmitAt = time.Now()
 					progressStats = m.statsLocked()
 					shouldEmit = true
 				}
 				m.mu.Unlock()
 
-				if reachedTarget {
+				if reachedNow {
 					probeCancel()
 				}
 				if shouldEmit {
@@ -334,10 +424,11 @@ func (m *Manager) HealthCheckWithTarget(
 
 	m.mu.Lock()
 	if completed > 0 {
-		sortPoolEntries(pool)
+		sortPoolItems(pool)
 		pool.hasHealthCheck = true
-		pool.cursor = 0
+		resetPoolWeights(pool)
 	}
+	pool.checking = false
 	m.checking = false
 	finalStats = m.statsLocked()
 	finalized = true
@@ -364,25 +455,36 @@ func normalizeTargetURLs(urls []string) []string {
 	return out
 }
 
-// Next selects the next eligible proxy from the active pool using round-robin
-// rotation. In direct mode it returns nil. Returned entries are copies.
+// Next selects the next eligible proxy from the active pool using EWMA latency
+// smooth weighted round-robin rotation. Expired quarantined entries are promoted
+// to half-open state automatically. In direct mode it returns nil.
 func (m *Manager) Next() *model.ProxyEntry {
+	return m.NextExcluding("")
+}
+
+// NextExcluding selects the next eligible proxy using EWMA smooth weighted
+// round-robin rotation while avoiding excludeKey whenever at least one other
+// eligible proxy is available (falls back to excludeKey only when it is the
+// sole eligible entry). Expired quarantined entries are promoted to half-open.
+func (m *Manager) NextExcluding(excludeKey string) *model.ProxyEntry {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	pool := m.activePoolLocked()
-	if pool == nil || len(pool.entries) == 0 {
+	if pool == nil || len(pool.items) == 0 {
 		return nil
 	}
 
+	promoteExpiredQuarantines(pool, m.nowTime())
+
 	// Prefer alive non-quarantined entries when available.
-	if cp, ok := pickNext(pool, true); ok {
+	if cp, ok := pickNextSWRR(pool, true, excludeKey); ok {
 		return cp
 	}
 
 	// Before a health check runs, allow rotating unchecked non-quarantined entries.
 	if !pool.hasHealthCheck {
-		if cp, ok := pickNext(pool, false); ok {
+		if cp, ok := pickNextSWRR(pool, false, excludeKey); ok {
 			return cp
 		}
 	}
@@ -390,26 +492,120 @@ func (m *Manager) Next() *model.ProxyEntry {
 	return nil
 }
 
-func pickNext(pool *proxyPool, requireAlive bool) (*model.ProxyEntry, bool) {
-	n := len(pool.entries)
-	start := pool.cursor % n
-	for i := 0; i < n; i++ {
-		idx := (start + i) % n
-		e := pool.entries[idx]
+func promoteExpiredQuarantines(pool *proxyPool, now time.Time) {
+	for i := range pool.items {
+		item := &pool.items[i]
+		if !item.entry.Quarantined || item.quarantinedUntil.IsZero() {
+			continue
+		}
+		if now.Before(item.quarantinedUntil) {
+			continue
+		}
+		// Promote to half-open: one repeat failure re-quarantines with escalated
+		// backoff; one success resets streak & cooldown.
+		item.entry.Quarantined = false
+		item.entry.Alive = true
+		item.quarantinedUntil = time.Time{}
+		threshold := item.lastThreshold
+		if threshold <= 0 {
+			threshold = quarantineTransientThreshold
+		}
+		item.entry.FailStreak = threshold - 1
+		item.currentWeight = 0
+	}
+}
+
+func pickNextSWRR(pool *proxyPool, requireAlive bool, excludeKey string) (*model.ProxyEntry, bool) {
+	eligibleCount := 0
+	nonExcludedCount := 0
+	for i := range pool.items {
+		e := pool.items[i].entry
 		if e.Quarantined {
 			continue
 		}
 		if requireAlive && !e.Alive {
 			continue
 		}
-		pool.cursor = (idx + 1) % n
-		cp := e
-		return &cp, true
+		eligibleCount++
+		if excludeKey == "" || EntryKey(&e) != excludeKey {
+			nonExcludedCount++
+		}
 	}
-	return nil, false
+	if eligibleCount == 0 {
+		return nil, false
+	}
+
+	applyExclude := excludeKey != "" && nonExcludedCount > 0
+
+	bestIdx := -1
+	totalWeight := 0
+	for i := range pool.items {
+		item := &pool.items[i]
+		e := item.entry
+		if e.Quarantined {
+			continue
+		}
+		if requireAlive && !e.Alive {
+			continue
+		}
+		if applyExclude && EntryKey(&e) == excludeKey {
+			continue
+		}
+		w := effectiveWeight(item)
+		item.currentWeight += w
+		totalWeight += w
+		if bestIdx == -1 || item.currentWeight > pool.items[bestIdx].currentWeight {
+			bestIdx = i
+		}
+	}
+	if bestIdx == -1 {
+		return nil, false
+	}
+
+	pool.items[bestIdx].currentWeight -= totalWeight
+	cp := pool.items[bestIdx].entry
+	return &cp, true
 }
 
-// ReportSuccess resets the failure streak and updates latency for the matching proxy.
+func effectiveLatencyMS(item *poolItem) float64 {
+	if item.ewmaLatencyMS > 0 {
+		return item.ewmaLatencyMS
+	}
+	return float64(item.entry.LatencyMS)
+}
+
+// effectiveWeight returns an integer SWRR weight corresponding to:
+// <1500ms -> 8 (4x), 1500-3000ms -> 4 (2x), >3000ms -> 2 (1x), halved when FailStreak > 0.
+func effectiveWeight(item *poolItem) int {
+	lat := effectiveLatencyMS(item)
+	var w int
+	switch {
+	case lat <= 0:
+		w = 4
+	case lat < 1500:
+		w = 8
+	case lat <= 3000:
+		w = 4
+	default:
+		w = 2
+	}
+	if item.entry.FailStreak > 0 {
+		w /= 2
+		if w < 1 {
+			w = 1
+		}
+	}
+	return w
+}
+
+func resetPoolWeights(pool *proxyPool) {
+	for i := range pool.items {
+		pool.items[i].currentWeight = 0
+	}
+}
+
+// ReportSuccess resets the failure streak and cooldown backoff for the matching
+// proxy and updates its EWMA latency (alpha = 0.25).
 func (m *Manager) ReportSuccess(displayOrKey string, latencyMS int64) {
 	if displayOrKey == "" {
 		return
@@ -422,16 +618,28 @@ func (m *Manager) ReportSuccess(displayOrKey string, latencyMS int64) {
 	if !ok {
 		return
 	}
-	e := &pool.entries[idx]
-	e.FailStreak = 0
+	item := &pool.items[idx]
+	e := &item.entry
+	if !e.Quarantined {
+		e.FailStreak = 0
+		item.cooldownCount = 0
+		item.quarantinedUntil = time.Time{}
+		item.lastThreshold = 0
+	}
 	if latencyMS >= 0 {
-		e.LatencyMS = latencyMS
+		if item.ewmaLatencyMS <= 0 {
+			item.ewmaLatencyMS = float64(latencyMS)
+		} else {
+			item.ewmaLatencyMS = ewmaAlpha*float64(latencyMS) + (1-ewmaAlpha)*item.ewmaLatencyMS
+		}
+		e.LatencyMS = int64(math.Round(item.ewmaLatencyMS))
 	}
 }
 
 // ReportFailure increments the consecutive failure streak for the matching proxy.
-// Hard bans (403/429/Cloudflare/soft-block) quarantine after 2 consecutive hits;
-// transient network errors quarantine after 3 consecutive hits.
+// Hard bans (403/429/Cloudflare/soft-block) quarantine after 2 consecutive hits
+// with cooldown 10m -> 20m -> 30m (cap 60m); transient errors quarantine after
+// 3 consecutive hits with cooldown 2m -> 4m -> 8m -> 16m (cap 30m).
 func (m *Manager) ReportFailure(displayOrKey string, hardBan bool) {
 	if displayOrKey == "" {
 		return
@@ -444,7 +652,8 @@ func (m *Manager) ReportFailure(displayOrKey string, hardBan bool) {
 	if !ok {
 		return
 	}
-	e := &pool.entries[idx]
+	item := &pool.items[idx]
+	e := &item.entry
 	e.FailStreak++
 	threshold := quarantineTransientThreshold
 	if hardBan {
@@ -453,10 +662,78 @@ func (m *Manager) ReportFailure(displayOrKey string, hardBan bool) {
 	if e.FailStreak >= threshold {
 		e.Quarantined = true
 		e.Alive = false
+		item.currentWeight = 0
+		item.lastThreshold = threshold
+		item.cooldownCount++
+		item.quarantinedUntil = m.nowTime().Add(quarantineCooldown(item.cooldownCount, hardBan))
 	}
 }
 
-// Stats returns a sanitized snapshot of the active proxy pool (no passwords or raw URLs).
+func quarantineCooldown(count int, hardBan bool) time.Duration {
+	schedule := transientCooldownSchedule
+	if hardBan {
+		schedule = hardBanCooldownSchedule
+	}
+	if count <= 1 {
+		return schedule[0]
+	}
+	idx := count - 1
+	if idx >= len(schedule) {
+		idx = len(schedule) - 1
+	}
+	return schedule[idx]
+}
+
+// ExportAlive returns credential-free "scheme://host:port" lines for all alive,
+// non-quarantined entries in the active pool sorted fastest-first. Entries carrying
+// authentication credentials are never emitted; their count is returned in omittedAuth.
+func (m *Manager) ExportAlive() (publicLines []string, omittedAuth int) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	pool := m.activePoolLocked()
+	if pool == nil {
+		return nil, 0
+	}
+
+	type exportRow struct {
+		line    string
+		latency float64
+	}
+	var rows []exportRow
+	for i := range pool.items {
+		item := &pool.items[i]
+		e := item.entry
+		if !e.Alive || e.Quarantined {
+			continue
+		}
+		if e.Username != "" || e.Password != "" {
+			omittedAuth++
+			continue
+		}
+		line := fmt.Sprintf("%s://%s", e.Scheme, net.JoinHostPort(e.Host, strconv.Itoa(e.Port)))
+		rows = append(rows, exportRow{
+			line:    line,
+			latency: effectiveLatencyMS(item),
+		})
+	}
+
+	sort.SliceStable(rows, func(i, j int) bool {
+		if rows[i].latency != rows[j].latency {
+			return rows[i].latency < rows[j].latency
+		}
+		return rows[i].line < rows[j].line
+	})
+
+	publicLines = make([]string, len(rows))
+	for i, r := range rows {
+		publicLines[i] = r.line
+	}
+	return publicLines, omittedAuth
+}
+
+// Stats returns a sanitized, read-only snapshot of the active proxy pool
+// (no passwords or raw URLs).
 func (m *Manager) Stats() model.ProxyStats {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -465,11 +742,8 @@ func (m *Manager) Stats() model.ProxyStats {
 
 func (m *Manager) statsLocked() model.ProxyStats {
 	stats := model.ProxyStats{
-		Mode:       m.mode,
-		Checking:   m.checking,
-		Checked:    m.checked,
-		CheckTotal: m.checkTotal,
-		Sample:     []model.ProxyPublic{},
+		Mode:   m.mode,
+		Sample: []model.ProxyPublic{},
 	}
 
 	pool := m.activePoolLocked()
@@ -477,23 +751,29 @@ func (m *Manager) statsLocked() model.ProxyStats {
 		return stats
 	}
 
+	stats.Checking = pool.checking
+	stats.Checked = pool.checked
+	stats.CheckTotal = pool.checkTotal
 	stats.TargetAlive = pool.targetAlive
-	stats.Total = len(pool.entries)
-	sampleLen := len(pool.entries)
+	stats.Total = len(pool.items)
+	sampleLen := len(pool.items)
 	if sampleLen > maxSampleSize {
 		sampleLen = maxSampleSize
 	}
 	stats.Sample = make([]model.ProxyPublic, 0, sampleLen)
 
+	now := m.nowTime()
 	var (
-		protocols    map[string]int
-		latencySum   int64
-		latencyCount int64
-		bestLatency  int64
+		protocols       map[string]int
+		latencySum      int64
+		latencyCount    int64
+		bestLatency     int64
+		nextRecoverySec int
 	)
 
-	for i := range pool.entries {
-		e := pool.entries[i]
+	for i := range pool.items {
+		item := &pool.items[i]
+		e := item.entry
 		if e.Alive && !e.Quarantined {
 			stats.Alive++
 			if protocols == nil {
@@ -510,6 +790,19 @@ func (m *Manager) statsLocked() model.ProxyStats {
 		}
 		if e.Quarantined {
 			stats.Quarantined++
+			if !item.quarantinedUntil.IsZero() {
+				rem := item.quarantinedUntil.Sub(now)
+				sec := 1
+				if rem > 0 {
+					sec = int(math.Ceil(rem.Seconds()))
+					if sec < 1 {
+						sec = 1
+					}
+				}
+				if nextRecoverySec == 0 || sec < nextRecoverySec {
+					nextRecoverySec = sec
+				}
+			}
 		}
 		if len(stats.Sample) < maxSampleSize {
 			stats.Sample = append(stats.Sample, e.Public())
@@ -523,6 +816,7 @@ func (m *Manager) statsLocked() model.ProxyStats {
 		stats.AvgLatencyMS = latencySum / latencyCount
 		stats.BestLatencyMS = bestLatency
 	}
+	stats.NextRecoverySec = nextRecoverySec
 
 	return stats
 }
@@ -552,9 +846,9 @@ func (m *Manager) findEntryLocked(displayOrKey string) (*proxyPool, int, bool) {
 	return nil, -1, false
 }
 
-func sortPoolEntries(pool *proxyPool) {
-	sort.SliceStable(pool.entries, func(i, j int) bool {
-		a, b := pool.entries[i], pool.entries[j]
+func sortPoolItems(pool *proxyPool) {
+	sort.SliceStable(pool.items, func(i, j int) bool {
+		a, b := pool.items[i].entry, pool.items[j].entry
 		ra, rb := entrySortRank(a), entrySortRank(b)
 		if ra != rb {
 			return ra < rb
@@ -595,7 +889,11 @@ func probeProxyTargets(
 		if ctx.Err() != nil {
 			return false, totalLatency
 		}
-		ok, latency := probeSingleTarget(ctx, client, targetURL, timeout)
+		// Give each target its own timeout budget while relying on the 3s TCP
+		// dial cap on target 1 to fail dead proxies quickly.
+		tCtx, cancel := context.WithTimeout(ctx, timeout)
+		ok, latency := probeSingleTarget(tCtx, client, targetURL)
+		cancel()
 		totalLatency += latency
 		if !ok {
 			return false, totalLatency
@@ -609,12 +907,8 @@ func probeSingleTarget(
 	ctx context.Context,
 	client *http.Client,
 	targetURL string,
-	timeout time.Duration,
 ) (ok bool, latencyMS int64) {
-	reqCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, targetURL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
 		return false, 0
 	}
@@ -675,8 +969,35 @@ func hasCloudflareMarker(body string) bool {
 	return false
 }
 
+func strictPublicDialControl(network, address string, _ syscall.RawConn) error {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return fmt.Errorf("ssrf guard: invalid peer address")
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return fmt.Errorf("ssrf guard: unparseable peer address")
+	}
+	if isDisallowedAddr(addr, true) || isDisallowedAddr(addr.Unmap(), true) {
+		return fmt.Errorf("ssrf guard: blocked disallowed address %s", addr.String())
+	}
+	return nil
+}
+
 func newStrictDirectClient(timeout time.Duration) *http.Client {
+	dialTimeout := defaultDialTimeout
+	if timeout > 0 && timeout < dialTimeout {
+		dialTimeout = timeout
+	}
+	dialer := &net.Dialer{
+		Timeout:   dialTimeout,
+		KeepAlive: 30 * time.Second,
+		Control:   strictPublicDialControl,
+	}
 	transport := &http.Transport{
+		DialContext:           dialer.DialContext,
+		TLSHandshakeTimeout:   defaultTLSHandshakeTimeout,
+		ResponseHeaderTimeout: defaultResponseHeaderTimeout,
 		TLSClientConfig: &tls.Config{
 			MinVersion:         tls.VersionTLS12,
 			InsecureSkipVerify: false,
@@ -687,6 +1008,15 @@ func newStrictDirectClient(timeout time.Duration) *http.Client {
 		Transport: transport,
 		Timeout:   timeout,
 		Jar:       nil,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= maxFetchRedirects {
+				return fmt.Errorf("stopped after %d redirects", maxFetchRedirects)
+			}
+			if !strings.EqualFold(req.URL.Scheme, "https") {
+				return errors.New("refused non-HTTPS redirect")
+			}
+			return nil
+		},
 	}
 }
 
@@ -699,14 +1029,26 @@ func defaultHTTPClientFactory(proxy *model.ProxyEntry, timeout time.Duration) (*
 	}
 	proxyURL, err := url.Parse(EntryKey(proxy))
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("invalid proxy URL for %s", proxy.Display)
+	}
+	dialTimeout := defaultDialTimeout
+	if timeout > 0 && timeout < dialTimeout {
+		dialTimeout = timeout
+	}
+	dialer := &net.Dialer{
+		Timeout:   dialTimeout,
+		KeepAlive: 30 * time.Second,
 	}
 	transport := &http.Transport{
-		Proxy: http.ProxyURL(proxyURL),
+		Proxy:                 http.ProxyURL(proxyURL),
+		DialContext:           dialer.DialContext,
+		TLSHandshakeTimeout:   defaultTLSHandshakeTimeout,
+		ResponseHeaderTimeout: defaultResponseHeaderTimeout,
 		TLSClientConfig: &tls.Config{
 			MinVersion:         tls.VersionTLS12,
 			InsecureSkipVerify: false,
 		},
+		ForceAttemptHTTP2: true,
 	}
 	return &http.Client{
 		Transport: transport,

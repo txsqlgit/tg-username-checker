@@ -667,13 +667,14 @@ func TestEngineKillSwitchWithRealHTTPProxy(t *testing.T) {
 	}
 
 	// Keep SSRF rules untouched in proxies.Manager by loading a public placeholder IP,
-	// while routing the real fragment.NewHTTPClient socket to the local mock proxy.
+	// while routing the test client exclusively through the local mock proxy.
 	parsed, _, _ := mgr.LoadCustom("http://203.0.113.55:8080", "http")
 	if parsed != 1 {
 		t.Fatalf("expected 1 loaded proxy, got %d", parsed)
 	}
 	mgr.SetMode(model.ProxyModeCustom)
 
+	allowedProxyAddr := net.JoinHostPort(proxyHost, strconv.Itoa(proxyPort))
 	tmeSrv := newMockTmeServer(t, nil)
 	nftSrv := newMockNFTServer(t, nil)
 	var logMu sync.Mutex
@@ -691,11 +692,19 @@ func TestEngineKillSwitchWithRealHTTPProxy(t *testing.T) {
 				t.Error("ClientFactory called with nil proxy in custom mode!")
 				return nil, fmt.Errorf("unexpected nil proxy")
 			}
-			return fragment.NewHTTPClient(&model.ProxyEntry{
-				Scheme: "http",
-				Host:   proxyHost,
-				Port:   proxyPort,
-			}, timeout)
+			dialer := &net.Dialer{Timeout: 3 * time.Second}
+			return &http.Client{
+				Timeout: timeout,
+				Transport: &http.Transport{
+					Proxy: http.ProxyURL(pu),
+					DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+						if addr != allowedProxyAddr {
+							return nil, fmt.Errorf("test kill-switch blocked non-proxy dial to %s", addr)
+						}
+						return dialer.DialContext(ctx, network, addr)
+					},
+				},
+			}, nil
 		},
 		Callbacks: Callbacks{
 			OnLog: func(entry model.LogEntry) {
@@ -847,7 +856,7 @@ func TestEngineSoftBlockRetryAndTmeCrossVerification(t *testing.T) {
 	})
 
 	if _, _, _, err := eng.Start(model.ScanConfig{
-		Usernames:   []string{"ibiza", "realfree1", "realfree2"},
+		Usernames:   []string{"ibiza", "realfree1", "realfree2", "realfree3", "realfree4", "realfree5"},
 		Concurrency: 1,
 		MaxRetries:  4,
 	}); err != nil {
@@ -876,8 +885,8 @@ func TestEngineSoftBlockRetryAndTmeCrossVerification(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read available.txt: %v", err)
 	}
-	if string(txt) != "realfree1\nrealfree2\n" {
-		t.Fatalf("expected only realfree1 & realfree2 in available.txt, got %q", string(txt))
+	if string(txt) != "realfree1\nrealfree2\nrealfree3\nrealfree4\nrealfree5\n" {
+		t.Fatalf("expected only realfree1..5 in available.txt, got %q", string(txt))
 	}
 
 	// Soft-blocked proxy1 must be quarantined after 2 consecutive soft rate-limit responses.
@@ -945,7 +954,7 @@ func TestEngineStage2FailClosedRetryAndQuarantine(t *testing.T) {
 	})
 
 	if _, _, _, err := eng.Start(model.ScanConfig{
-		Usernames:   []string{"stage2a", "stage2b", "stage2c"},
+		Usernames:   []string{"stage2a", "stage2b", "stage2c", "stage2d", "stage2e", "stage2f"},
 		Concurrency: 1,
 		MaxRetries:  4,
 	}); err != nil {
@@ -954,8 +963,8 @@ func TestEngineStage2FailClosedRetryAndQuarantine(t *testing.T) {
 	waitForIdle(t, eng, 5*time.Second)
 
 	st := eng.Stats()
-	if st.Available != 3 || st.Processed != 3 {
-		t.Fatalf("expected all 3 to retry onto healthy proxy2 and pass 4/4, got %+v", st)
+	if st.Available != 6 || st.Processed != 6 {
+		t.Fatalf("expected all 6 to retry onto healthy proxy2 and pass 4/4, got %+v", st)
 	}
 	if ps := mgr.Stats(); ps.Quarantined != 1 {
 		t.Fatalf("expected failing Stage 2 proxy1 quarantined, got %+v", ps)
@@ -1311,5 +1320,193 @@ func TestEngineStage5To7OraclePerProxySession(t *testing.T) {
 	}
 	if bootHits.Load() != 1 {
 		t.Fatalf("expected single cached PeerSession bootstrap across all 4 usernames on same proxy, got %d", bootHits.Load())
+	}
+}
+
+func TestEngineDBCountsHydrationRescanAndRetryFailed(t *testing.T) {
+	store, err := storage.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer store.Close()
+
+	exporter, err := storage.NewExporter(t.TempDir())
+	if err != nil {
+		t.Fatalf("new exporter: %v", err)
+	}
+
+	// Pre-populate SQLite from a "previous session" before Engine creation.
+	now := time.Now().UTC().Format(time.RFC3339)
+	if err := store.UpsertBatch(context.Background(), []model.CheckResult{
+		{Username: "oldavail1", Status: model.StatusAvailable, Details: "ok", CheckedAt: now},
+		{Username: "olderr01", Status: model.StatusError, Details: "timeout", CheckedAt: now},
+		{Username: "oldrate1", Status: model.StatusRateLimited, Details: "429", CheckedAt: now},
+	}); err != nil {
+		t.Fatalf("seed batch: %v", err)
+	}
+
+	var flipToTaken atomic.Bool
+	fragSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		u := strings.TrimPrefix(r.URL.Path, "/username/")
+		if u == "oldavail1" && flipToTaken.Load() {
+			_, _ = w.Write([]byte(`<div class="tm-status-taken">Taken</div>`))
+			return
+		}
+		_, _ = w.Write([]byte(availHTML(u)))
+	}))
+	defer fragSrv.Close()
+
+	tmeSrv := newMockTmeServer(t, nil)
+	nftSrv := newMockNFTServer(t, nil)
+
+	eng := NewEngine(Options{
+		Store:          store,
+		Exporter:       exporter,
+		BaseURL:        fragSrv.URL,
+		TmeBaseURL:     tmeSrv.URL,
+		NFTBaseURL:     nftSrv.URL,
+		RetryBaseDelay: 5 * time.Millisecond,
+	})
+
+	// Startup hydration must reflect existing SQLite rows immediately.
+	st0 := eng.Stats()
+	if st0.DBTotal != 3 || st0.DBCounts[model.StatusAvailable] != 1 || st0.DBCounts[model.StatusError] != 1 || st0.DBCounts[model.StatusRateLimited] != 1 {
+		t.Fatalf("unexpected hydrated DB counts on startup: %+v", st0)
+	}
+
+	// Cross-session Rescan changing oldavail1 from AVAILABLE -> TAKEN must decrement AVAILABLE and increment TAKEN without changing DBTotal.
+	flipToTaken.Store(true)
+	res, err := eng.Rescan(context.Background(), "oldavail1", false)
+	if err != nil || res.Status != model.StatusTaken {
+		t.Fatalf("rescan oldavail1: res=%+v err=%v", res, err)
+	}
+	st1 := eng.Stats()
+	if st1.DBTotal != 3 || st1.DBCounts[model.StatusAvailable] != 0 || st1.DBCounts[model.StatusTaken] != 1 {
+		t.Fatalf("cross-session rescan DB counts wrong: %+v", st1)
+	}
+
+	// RetryFailed must re-queue olderr01 + oldrate1 and turn both into AVAILABLE.
+	queued, err := eng.RetryFailed(context.Background(), model.ScanConfig{Concurrency: 2, MaxRetries: 1})
+	if err != nil || queued != 2 {
+		t.Fatalf("RetryFailed: queued=%d err=%v", queued, err)
+	}
+	waitForIdle(t, eng, 5*time.Second)
+
+	st2 := eng.Stats()
+	if st2.DBTotal != 3 || st2.DBCounts[model.StatusAvailable] != 2 || st2.DBCounts[model.StatusTaken] != 1 || st2.DBCounts[model.StatusError] != 0 || st2.DBCounts[model.StatusRateLimited] != 0 {
+		t.Fatalf("post-RetryFailed DB counts wrong: %+v", st2)
+	}
+}
+
+func TestEngineSnapshotProxyModeAndNextExcludingRetry(t *testing.T) {
+	store, err := storage.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer store.Close()
+
+	exporter, err := storage.NewExporter(t.TempDir())
+	if err != nil {
+		t.Fatalf("new exporter: %v", err)
+	}
+
+	mgr := proxies.NewManager(nil)
+	parsed, _, _ := mgr.LoadCustom("http://203.0.113.10:8080\nhttp://203.0.113.20:8080", "http")
+	if parsed != 2 {
+		t.Fatalf("expected 2 proxies, got %d", parsed)
+	}
+	mgr.SetMode(model.ProxyModeCustom)
+
+	var firstProxy atomic.Value
+	var switchedProxy atomic.Bool
+	var directAttempted atomic.Bool
+	var flipToDirect atomic.Bool
+
+	fragSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyHeader := r.Header.Get("X-Test-Proxy")
+		if proxyHeader == "direct" {
+			directAttempted.Store(true)
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		if flipToDirect.Load() {
+			mgr.SetMode(model.ProxyModeDirect)
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		if prev := firstProxy.Load(); prev == nil {
+			firstProxy.Store(proxyHeader)
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		} else if prev.(string) != proxyHeader {
+			switchedProxy.Store(true)
+		}
+		u := strings.TrimPrefix(r.URL.Path, "/username/")
+		_, _ = w.Write([]byte(availHTML(u)))
+	}))
+	defer fragSrv.Close()
+
+	tmeSrv := newMockTmeServer(t, nil)
+	nftSrv := newMockNFTServer(t, nil)
+
+	eng := NewEngine(Options{
+		Store:          store,
+		Exporter:       exporter,
+		ProxyMgr:       mgr,
+		BaseURL:        fragSrv.URL,
+		TmeBaseURL:     tmeSrv.URL,
+		NFTBaseURL:     nftSrv.URL,
+		RetryBaseDelay: 5 * time.Millisecond,
+		ClientFactory: func(p *model.ProxyEntry, timeout time.Duration) (*http.Client, error) {
+			tag := "direct"
+			if p != nil {
+				tag = p.Host
+			}
+			return &http.Client{
+				Timeout: timeout,
+				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					r2 := req.Clone(req.Context())
+					r2.Header.Set("X-Test-Proxy", tag)
+					return http.DefaultTransport.RoundTrip(r2)
+				}),
+			}, nil
+		},
+	})
+
+	// 1. Retry must switch away from the failing proxy via NextExcluding.
+	if _, _, _, err := eng.Start(model.ScanConfig{
+		Usernames:   []string{"retryswitch1"},
+		Concurrency: 1,
+		MaxRetries:  2,
+		ProxyMode:   model.ProxyModeCustom,
+	}); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	waitForIdle(t, eng, 5*time.Second)
+
+	if !switchedProxy.Load() {
+		t.Fatalf("expected retry to switch away from failing proxy via NextExcluding")
+	}
+	if st := eng.Stats(); st.Available != 1 {
+		t.Fatalf("expected AVAILABLE after retry on second proxy, got %+v", st)
+	}
+
+	// 2. Flipping global proxy mode to direct mid-scan must NEVER leak a direct request (Kill Switch trips fail-closed).
+	flipToDirect.Store(true)
+	if _, _, _, err := eng.Start(model.ScanConfig{
+		Usernames:   []string{"midscanflip1", "midscanflip2"},
+		Concurrency: 1,
+		MaxRetries:  2,
+		ProxyMode:   model.ProxyModeCustom,
+	}); err != nil {
+		t.Fatalf("start midscanflip: %v", err)
+	}
+	waitForIdle(t, eng, 5*time.Second)
+
+	if directAttempted.Load() {
+		t.Fatalf("mid-scan SetMode(direct) leaked direct request despite proxyMode snapshot!")
+	}
+	if st := eng.Stats(); st.Error < 1 {
+		t.Fatalf("expected fail-closed Kill Switch ERROR when mode flipped mid-scan, got %+v", st)
 	}
 }

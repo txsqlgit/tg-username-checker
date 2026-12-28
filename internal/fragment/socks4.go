@@ -63,6 +63,11 @@ func (d *socks4Dialer) DialContext(ctx context.Context, network, addr string) (n
 		return nil, errors.New("socks4: invalid target host")
 	}
 
+	req, err := buildSOCKS4Request(host, uint16(port), d.userID)
+	if err != nil {
+		return nil, err
+	}
+
 	conn, err := d.forward.DialContext(ctx, "tcp", d.address)
 	if err != nil {
 		return nil, fmt.Errorf("socks4: proxy dial failed: %w", err)
@@ -86,10 +91,6 @@ func (d *socks4Dialer) DialContext(ctx context.Context, network, addr string) (n
 	})
 	defer stopCancel()
 
-	req, err := buildSOCKS4Request(host, uint16(port), d.userID)
-	if err != nil {
-		return nil, err
-	}
 	if _, err := conn.Write(req); err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -109,11 +110,15 @@ func (d *socks4Dialer) DialContext(ctx context.Context, network, addr string) (n
 		return nil, fmt.Errorf("socks4: request rejected (code 0x%02x)", resp[1])
 	}
 
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
+	if !stopCancel() {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return nil, context.Canceled
 	}
 
-	// Clear handshake deadline so the caller's HTTP transport governs I/O.
+	// Clear handshake deadline only after stopCancel confirms AfterFunc will
+	// not race and stamp an expired deadline onto the returned connection.
 	_ = conn.SetDeadline(time.Time{})
 	closeOnErr = false
 	return conn, nil

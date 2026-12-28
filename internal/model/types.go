@@ -50,32 +50,36 @@ const (
 
 // CheckResult is the canonical result of checking a single username.
 type CheckResult struct {
-	Username   string `json:"username"`
-	Status     Status `json:"status"`
-	Details    string `json:"details"`
-	HTTPStatus int    `json:"http_status"`
-	ProxyUsed  string `json:"proxy_used"`
-	LatencyMS  int64  `json:"latency_ms"`
-	IsFourChar bool   `json:"is_four_char"`
-	CheckedAt  string `json:"checked_at"`
+	Username        string `json:"username"`
+	Status          Status `json:"status"`
+	Details         string `json:"details"`
+	HTTPStatus      int    `json:"http_status"`
+	ProxyUsed       string `json:"proxy_used"`
+	LatencyMS       int64  `json:"latency_ms"`
+	Stage1LatencyMS int64  `json:"-"`
+	IsFourChar      bool   `json:"is_four_char"`
+	CheckedAt       string `json:"checked_at"`
 }
 
 // ScanStats summarizes engine progress and outcome counters.
 type ScanStats struct {
-	State       ScanState `json:"state"`
-	Total       int       `json:"total"`
-	Processed   int       `json:"processed"`
-	Available   int       `json:"available"`
-	Auction     int       `json:"auction"`
-	Taken       int       `json:"taken"`
-	Sold        int       `json:"sold"`
-	RateLimited int       `json:"rate_limited"`
-	Blocked     int       `json:"blocked"`
-	Invalid     int       `json:"invalid"`
-	Error       int       `json:"error"`
-	Unknown     int       `json:"unknown"`
-	RPS         float64   `json:"rps"`
-	ElapsedMS   int64     `json:"elapsed_ms"`
+	State       ScanState      `json:"state"`
+	Total       int            `json:"total"`
+	Processed   int            `json:"processed"`
+	Available   int            `json:"available"`
+	Auction     int            `json:"auction"`
+	Taken       int            `json:"taken"`
+	Sold        int            `json:"sold"`
+	RateLimited int            `json:"rate_limited"`
+	Blocked     int            `json:"blocked"`
+	Invalid     int            `json:"invalid"`
+	Error       int            `json:"error"`
+	Unknown     int            `json:"unknown"`
+	RPS         float64        `json:"rps"`
+	ElapsedMS   int64          `json:"elapsed_ms"`
+	ETASec      int            `json:"eta_sec,omitempty"`
+	DBTotal     int            `json:"db_total,omitempty"`
+	DBCounts    map[Status]int `json:"db_counts,omitempty"`
 }
 
 // ProxyEntry holds full proxy metadata including credentials omitted from JSON.
@@ -86,6 +90,7 @@ type ProxyEntry struct {
 	Port        int    `json:"port"`
 	Username    string `json:"-"`
 	Password    string `json:"-"`
+	PublicFeed  bool   `json:"-"`
 	Display     string `json:"display"`
 	Alive       bool   `json:"alive"`
 	Quarantined bool   `json:"quarantined"`
@@ -115,18 +120,19 @@ type ProxyPublic struct {
 
 // ProxyStats summarizes the proxy pool state and a sanitized sample.
 type ProxyStats struct {
-	Mode          ProxyMode      `json:"mode"`
-	Total         int            `json:"total"`
-	Alive         int            `json:"alive"`
-	Quarantined   int            `json:"quarantined"`
-	Checking      bool           `json:"checking"`
-	Checked       int            `json:"checked"`
-	CheckTotal    int            `json:"check_total"`
-	TargetAlive   int            `json:"target_alive,omitempty"`
-	AvgLatencyMS  int64          `json:"avg_latency_ms"`
-	BestLatencyMS int64          `json:"best_latency_ms"`
-	Protocols     map[string]int `json:"protocols,omitempty"`
-	Sample        []ProxyPublic  `json:"sample"`
+	Mode            ProxyMode      `json:"mode"`
+	Total           int            `json:"total"`
+	Alive           int            `json:"alive"`
+	Quarantined     int            `json:"quarantined"`
+	NextRecoverySec int            `json:"next_recovery_sec,omitempty"`
+	Checking        bool           `json:"checking"`
+	Checked         int            `json:"checked"`
+	CheckTotal      int            `json:"check_total"`
+	TargetAlive     int            `json:"target_alive,omitempty"`
+	AvgLatencyMS    int64          `json:"avg_latency_ms"`
+	BestLatencyMS   int64          `json:"best_latency_ms"`
+	Protocols       map[string]int `json:"protocols,omitempty"`
+	Sample          []ProxyPublic  `json:"sample"`
 }
 
 // ScanConfig specifies parameters for starting a scan job.
@@ -165,6 +171,7 @@ type GeneratorConfig struct {
 	MaxLen            int    `json:"max_len"`
 	Count             int    `json:"count"`
 	Style             string `json:"style"`
+	Pattern           string `json:"pattern,omitempty"`
 	Prefix            string `json:"prefix"`
 	Suffix            string `json:"suffix"`
 	Alphabet          string `json:"alphabet"`
@@ -177,6 +184,7 @@ type GeneratorConfig struct {
 // Normalize trims fields and applies safe defaults for generation bounds.
 func (c *GeneratorConfig) Normalize() {
 	c.Style = strings.ToLower(strings.TrimSpace(c.Style))
+	c.Pattern = strings.TrimSpace(c.Pattern)
 	c.Prefix = strings.ToLower(strings.TrimSpace(c.Prefix))
 	c.Suffix = strings.ToLower(strings.TrimSpace(c.Suffix))
 	c.Alphabet = strings.TrimSpace(c.Alphabet)

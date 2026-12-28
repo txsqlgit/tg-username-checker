@@ -387,6 +387,7 @@ func TestFetchGitHubPartialAndFullFailure(t *testing.T) {
 	defer failSrv.Close()
 
 	mgr := NewManager(nil)
+	mgr.fetchClient = func(timeout time.Duration) *http.Client { return &http.Client{Timeout: timeout} }
 	mgr.SetMode(model.ProxyModeGitHub)
 
 	fetched, rejected, dupes, err := mgr.FetchGitHub(context.Background(), []string{
@@ -478,23 +479,23 @@ func TestHealthCheckTargetsDualTargetAndCaptivePortal(t *testing.T) {
 	responsesByHost := map[string]map[string]mockResp{
 		// Both Fragment and t.me return valid 200 HTML -> alive, summed latency, single client reused.
 		"198.51.100.30": {
-			"https://fragment.com": {status: http.StatusOK, body: "<html><title>Fragment</title></html>", delay: 20 * time.Millisecond},
-			"https://t.me":         {status: http.StatusOK, body: "<html><title>Telegram</title></html>", delay: 25 * time.Millisecond},
+			"https://fragment.com/stars/buy": {status: http.StatusOK, body: "<html><title>Fragment</title></html>", delay: 20 * time.Millisecond},
+			"https://t.me":                   {status: http.StatusOK, body: "<html><title>Telegram</title></html>", delay: 25 * time.Millisecond},
 		},
 		// Fragment OK, t.me blocked (403) -> rejected.
 		"198.51.100.31": {
-			"https://fragment.com": {status: http.StatusOK, body: "<html>Fragment</html>"},
-			"https://t.me":         {status: http.StatusForbidden, body: "blocked"},
+			"https://fragment.com/stars/buy": {status: http.StatusOK, body: "<html>Fragment</html>"},
+			"https://t.me":                   {status: http.StatusForbidden, body: "blocked"},
 		},
 		// Fragment OK, t.me returns captive-portal 200 without "telegram" -> rejected.
 		"198.51.100.32": {
-			"https://fragment.com": {status: http.StatusOK, body: "<html>Fragment</html>"},
-			"https://t.me":         {status: http.StatusOK, body: "<html>Wi-Fi Login Portal</html>"},
+			"https://fragment.com/stars/buy": {status: http.StatusOK, body: "<html>Fragment</html>"},
+			"https://t.me":                   {status: http.StatusOK, body: "<html>Wi-Fi Login Portal</html>"},
 		},
 		// Fragment returns captive-portal 200 without "fragment" -> rejected immediately without hitting t.me.
 		"198.51.100.33": {
-			"https://fragment.com": {status: http.StatusOK, body: "<html>ISP Block Page</html>"},
-			"https://t.me":         {status: http.StatusOK, body: "<html>Telegram</html>"},
+			"https://fragment.com/stars/buy": {status: http.StatusOK, body: "<html>ISP Block Page</html>"},
+			"https://t.me":                   {status: http.StatusOK, body: "<html>Telegram</html>"},
 		},
 	}
 
@@ -559,7 +560,7 @@ func TestHealthCheckTargetsDualTargetAndCaptivePortal(t *testing.T) {
 		}
 	}
 	if len(probedURLs["198.51.100.30"]) != 2 ||
-		probedURLs["198.51.100.30"][0] != "https://fragment.com" ||
+		probedURLs["198.51.100.30"][0] != "https://fragment.com/stars/buy" ||
 		probedURLs["198.51.100.30"][1] != "https://t.me" {
 		t.Errorf("unexpected probe order for passing proxy: %+v", probedURLs["198.51.100.30"])
 	}
@@ -670,6 +671,7 @@ func TestFetchSourcesPriorityInterleavingAndSchemes(t *testing.T) {
 	defer tier2.Close()
 
 	mgr := NewManager(nil)
+	mgr.fetchClient = func(timeout time.Duration) *http.Client { return &http.Client{Timeout: timeout} }
 	mgr.SetMode(model.ProxyModeGitHub)
 	fetched, rejected, dupes, err := mgr.FetchSources(context.Background(), []ProxySource{
 		{Name: "t2", URL: tier2.URL, DefaultScheme: "http", Priority: 2},
@@ -808,6 +810,7 @@ func TestTargetAliveScopedPerPoolAndStripTrailingTag(t *testing.T) {
 	}
 
 	mgr := NewManager(factory)
+	mgr.fetchClient = func(timeout time.Duration) *http.Client { return &http.Client{Timeout: timeout} }
 	fetched, rejected, _, err := mgr.FetchSources(context.Background(), []ProxySource{
 		{Name: "tagged", URL: srv.URL, DefaultScheme: "http", Priority: 1, StripTrailingTag: true},
 	})
@@ -841,4 +844,457 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
 	return f(r)
+}
+
+func TestDefaultHealthCheckURLsAndSourceTiers(t *testing.T) {
+	if len(DefaultHealthCheckURLs) != 2 ||
+		DefaultHealthCheckURLs[0] != "https://fragment.com/stars/buy" ||
+		DefaultHealthCheckURLs[1] != "https://t.me" {
+		t.Fatalf("unexpected DefaultHealthCheckURLs: %+v", DefaultHealthCheckURLs)
+	}
+
+	prioByName := make(map[string]int, len(DefaultProxySources))
+	for _, s := range DefaultProxySources {
+		prioByName[s.Name] = s.Priority
+	}
+
+	for _, name := range []string{
+		"proxyscrape-v4-http-elite",
+		"vpslab-http-elite",
+		"proxmint-socks5",
+		"zloi-hideip-http",
+		"proxmint-elite",
+		"zloi-hideip-socks5",
+		"monosans-socks5",
+	} {
+		if got := prioByName[name]; got != 1 {
+			t.Errorf("source %q priority = %d, want 1", name, got)
+		}
+	}
+	for _, name := range []string{
+		"iplocate-http",
+		"vpslab-http-ssl",
+		"monosans-socks4",
+		"monosans-http",
+		"proxyscrape-v4-socks5",
+	} {
+		if got := prioByName[name]; got != 2 {
+			t.Errorf("source %q priority = %d, want 2", name, got)
+		}
+	}
+	if got := prioByName["proxifly-http"]; got != 3 {
+		t.Errorf("source %q priority = %d, want 3", "proxifly-http", got)
+	}
+}
+
+func TestFetchSourcesSortsPriorityBeforeDedupAndMarksPublicFeed(t *testing.T) {
+	p2Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("198.51.100.1:8080\n198.51.100.2:8080\n10.0.0.5:8080\n"))
+	}))
+	defer p2Srv.Close()
+
+	p1Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("198.51.100.1:8080\n"))
+	}))
+	defer p1Srv.Close()
+
+	mgr := NewManager(nil)
+	mgr.fetchClient = func(timeout time.Duration) *http.Client { return &http.Client{Timeout: timeout} }
+	mgr.SetMode(model.ProxyModeGitHub)
+
+	fetched, rejected, dupes, err := mgr.FetchSources(context.Background(), []ProxySource{
+		{Name: "low", URL: p2Srv.URL, DefaultScheme: "http", Priority: 2},
+		{Name: "high", URL: p1Srv.URL, DefaultScheme: "http", Priority: 1},
+	})
+	if err != nil {
+		t.Fatalf("FetchSources error: %v", err)
+	}
+	if fetched != 2 || rejected != 1 || dupes != 1 {
+		t.Fatalf("got fetched=%d rejected=%d dupes=%d, want 2/1/1", fetched, rejected, dupes)
+	}
+	// Duplicate 198.51.100.1:8080 must have been kept in Priority 1 (ahead of 198.51.100.2:8080).
+	stats := mgr.Stats()
+	if stats.Sample[0].Display != "http://198.51.100.1:8080" {
+		t.Fatalf("expected P1 duplicate promoted first, got %+v", stats.Sample)
+	}
+	entry := mgr.Next()
+	if entry == nil || !entry.PublicFeed {
+		t.Fatalf("expected PublicFeed=true on fetched entry, got %+v", entry)
+	}
+}
+
+func TestParseListAndStrictSSRFRanges(t *testing.T) {
+	alwaysBlocked := []string{
+		"0.0.0.1:8080",
+		"100.64.0.1:8080",
+		"100.100.100.200:80",
+		"255.255.255.255:8080",
+		"[64:ff9b::7f00:1]:8080",
+		"[fd00:ec2::254]:80",
+		"[::ffff:100.64.0.1]:8080",
+		"[::ffff:0.0.0.1]:8080",
+	}
+	entries, rejected, _ := ParseList(strings.Join(alwaysBlocked, "\n"), "http")
+	if len(entries) != 0 || rejected != len(alwaysBlocked) {
+		t.Fatalf("ParseList failed to block all always-disallowed ranges: len=%d rejected=%d entries=%+v", len(entries), rejected, entries)
+	}
+
+	privateLAN := []string{
+		"10.0.0.5:8080",
+		"172.16.0.5:8080",
+		"192.168.1.5:8080",
+		"[fd12:3456::1]:8080",
+	}
+	// Custom ParseList permits RFC1918 / ULA LAN proxies with PublicFeed=false.
+	customEntries, customRej, _ := ParseList(strings.Join(privateLAN, "\n"), "http")
+	if len(customEntries) != len(privateLAN) || customRej != 0 {
+		t.Fatalf("ParseList should allow LAN private proxies: len=%d rej=%d", len(customEntries), customRej)
+	}
+	for _, e := range customEntries {
+		if e.PublicFeed {
+			t.Fatalf("expected PublicFeed=false for custom entry %+v", e)
+		}
+	}
+
+	// ParseListStrict rejects all private ranges and marks PublicFeed=true on public ones.
+	strictEntries, strictRej, _ := ParseListStrict(strings.Join(append(privateLAN, "198.51.100.77:8080"), "\n"), "http")
+	if len(strictEntries) != 1 || strictRej != len(privateLAN) {
+		t.Fatalf("ParseListStrict unexpected counts: len=%d rej=%d entries=%+v", len(strictEntries), strictRej, strictEntries)
+	}
+	if !strictEntries[0].PublicFeed {
+		t.Fatalf("expected PublicFeed=true for strict entry %+v", strictEntries[0])
+	}
+}
+
+func TestStrictDirectClientBlocksSSRFAndDowngrades(t *testing.T) {
+	for _, addr := range []string{
+		"127.0.0.1:8080",
+		"10.0.0.1:8080",
+		"172.16.0.1:8080",
+		"192.168.1.1:8080",
+		"169.254.169.254:80",
+		"100.100.100.200:80",
+		"0.0.0.1:80",
+		"[::1]:8080",
+		"[fd00:ec2::254]:80",
+		"[64:ff9b::7f00:1]:80",
+	} {
+		if err := strictPublicDialControl("tcp", addr, nil); err == nil {
+			t.Errorf("strictPublicDialControl(%q) = nil, want error", addr)
+		}
+	}
+	if err := strictPublicDialControl("tcp", "198.51.100.10:443", nil); err != nil {
+		t.Errorf("strictPublicDialControl rejected public IP: %v", err)
+	}
+
+	client := newStrictDirectClient(3 * time.Second)
+	defer client.CloseIdleConnections()
+
+	httpReq, _ := http.NewRequest(http.MethodGet, "http://example.com/list.txt", nil)
+	if err := client.CheckRedirect(httpReq, []*http.Request{httpReq}); err == nil {
+		t.Fatal("expected HTTP redirect downgrade to be rejected")
+	}
+
+	httpsReq, _ := http.NewRequest(http.MethodGet, "https://example.com/list.txt", nil)
+	via := make([]*http.Request, maxFetchRedirects)
+	if err := client.CheckRedirect(httpsReq, via); err == nil {
+		t.Fatal("expected >5 redirects to be rejected")
+	}
+	if err := client.CheckRedirect(httpsReq, via[:maxFetchRedirects-1]); err != nil {
+		t.Fatalf("expected valid HTTPS redirect under limit to pass, got %v", err)
+	}
+}
+
+func TestSWRRWeightingEWMAAndNextExcluding(t *testing.T) {
+	mgr := NewManager(nil)
+	mgr.SetMode(model.ProxyModeCustom)
+	mgr.LoadCustom(strings.Join([]string{
+		"http://198.51.100.1:8080", // fast: 500ms -> weight 8 (4x)
+		"http://198.51.100.2:8080", // med:  2000ms -> weight 4 (2x)
+		"http://198.51.100.3:8080", // slow: 4000ms -> weight 2 (1x)
+	}, "\n"), "http")
+
+	// Mark all alive with known latencies.
+	mgr.mu.Lock()
+	mgr.custom.hasHealthCheck = true
+	mgr.custom.items[0].entry.Alive = true
+	mgr.custom.items[0].entry.LatencyMS = 500
+	mgr.custom.items[0].ewmaLatencyMS = 500
+	mgr.custom.items[1].entry.Alive = true
+	mgr.custom.items[1].entry.LatencyMS = 2000
+	mgr.custom.items[1].ewmaLatencyMS = 2000
+	mgr.custom.items[2].entry.Alive = true
+	mgr.custom.items[2].entry.LatencyMS = 4000
+	mgr.custom.items[2].ewmaLatencyMS = 4000
+	mgr.mu.Unlock()
+
+	// Total weight = 8 + 4 + 2 = 14 -> over 14 picks expect 8:4:2.
+	counts := map[string]int{}
+	for i := 0; i < 14; i++ {
+		p := mgr.Next()
+		if p == nil {
+			t.Fatal("unexpected nil from Next()")
+		}
+		counts[p.Host]++
+	}
+	if counts["198.51.100.1"] != 8 || counts["198.51.100.2"] != 4 || counts["198.51.100.3"] != 2 {
+		t.Fatalf("unexpected SWRR distribution: %+v (want 8/4/2)", counts)
+	}
+
+	// NextExcluding must avoid the excluded proxy when >= 2 eligible entries exist.
+	for i := 0; i < 10; i++ {
+		p := mgr.NextExcluding("http://198.51.100.1:8080")
+		if p == nil || p.Host == "198.51.100.1" {
+			t.Fatalf("NextExcluding returned excluded proxy: %+v", p)
+		}
+	}
+
+	// EWMA update: alpha=0.25 -> 0.25*1300 + 0.75*500 = 700.
+	mgr.ReportSuccess("http://198.51.100.1:8080", 1300)
+	mgr.mu.RLock()
+	gotEWMA := mgr.custom.items[0].ewmaLatencyMS
+	gotLat := mgr.custom.items[0].entry.LatencyMS
+	mgr.mu.RUnlock()
+	if gotEWMA != 700 || gotLat != 700 {
+		t.Fatalf("EWMA mismatch: ewma=%v latency=%d, want 700", gotEWMA, gotLat)
+	}
+
+	// Dirty streak halves weight.
+	mgr.ReportFailure("http://198.51.100.1:8080", false)
+	mgr.mu.RLock()
+	if w := effectiveWeight(&mgr.custom.items[0]); w != 4 {
+		t.Fatalf("expected FailStreak>0 to halve weight from 8 to 4, got %d", w)
+	}
+	mgr.mu.RUnlock()
+
+	// NextExcluding fallback when only 1 eligible entry remains.
+	mgr.ReportFailure("http://198.51.100.2:8080", true)
+	mgr.ReportFailure("http://198.51.100.2:8080", true)
+	mgr.ReportFailure("http://198.51.100.3:8080", true)
+	mgr.ReportFailure("http://198.51.100.3:8080", true)
+	solo := mgr.NextExcluding("http://198.51.100.1:8080")
+	if solo == nil || solo.Host != "198.51.100.1" {
+		t.Fatalf("expected fallback to sole eligible proxy, got %+v", solo)
+	}
+}
+
+func TestQuarantineCooldownHalfOpenAndEscalation(t *testing.T) {
+	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	mgr := NewManager(nil)
+	mgr.now = func() time.Time { return now }
+	mgr.SetMode(model.ProxyModeCustom)
+	mgr.LoadCustom("http://198.51.100.10:8080", "http")
+	key := "http://198.51.100.10:8080"
+
+	// Transient quarantine (3 consecutive) -> 2m cooldown.
+	mgr.ReportFailure(key, false)
+	mgr.ReportFailure(key, false)
+	mgr.ReportFailure(key, false)
+	st := mgr.Stats()
+	if st.Quarantined != 1 || st.NextRecoverySec != 120 {
+		t.Fatalf("expected 2m cooldown (120s), got %+v", st)
+	}
+	// Stale in-flight success while quarantined must NOT clear quarantine.
+	mgr.ReportSuccess(key, 100)
+	if mgr.Next() != nil {
+		t.Fatal("expected nil before cooldown expiry")
+	}
+
+	// Advance 90s -> 30s remaining, still quarantined.
+	now = now.Add(90 * time.Second)
+	if st := mgr.Stats(); st.NextRecoverySec != 30 {
+		t.Fatalf("expected 30s remaining, got %d", st.NextRecoverySec)
+	}
+
+	// Advance another 30s -> expires, Next() promotes to half-open.
+	now = now.Add(30 * time.Second)
+	p := mgr.Next()
+	if p == nil || p.Quarantined || !p.Alive || p.FailStreak != quarantineTransientThreshold-1 {
+		t.Fatalf("expected half-open promotion, got %+v", p)
+	}
+
+	// One repeat transient failure immediately re-quarantines with escalated 4m cooldown.
+	mgr.ReportFailure(key, false)
+	if st := mgr.Stats(); st.Quarantined != 1 || st.NextRecoverySec != 240 {
+		t.Fatalf("expected escalated 4m cooldown (240s), got %+v", st)
+	}
+
+	// Expire and recover via ReportSuccess -> resets streak & cooldown.
+	now = now.Add(4 * time.Minute)
+	if mgr.Next() == nil {
+		t.Fatal("expected half-open proxy after 4m")
+	}
+	mgr.ReportSuccess(key, 200)
+	mgr.ReportFailure(key, false)
+	if st := mgr.Stats(); st.Quarantined != 0 {
+		t.Fatalf("expected reset streak after success, got quarantined=%d", st.Quarantined)
+	}
+
+	// Verify hard-ban schedule: 10m -> 20m -> 30m -> 60m (cap).
+	wantHB := []time.Duration{10 * time.Minute, 20 * time.Minute, 30 * time.Minute, 60 * time.Minute, 60 * time.Minute}
+	for i, want := range wantHB {
+		if got := quarantineCooldown(i+1, true); got != want {
+			t.Errorf("hardBan cooldown[%d] = %s, want %s", i+1, got, want)
+		}
+	}
+}
+
+func TestExportAliveOmitsAuthAndSortsFastestFirst(t *testing.T) {
+	mgr := NewManager(nil)
+	mgr.SetMode(model.ProxyModeCustom)
+	mgr.LoadCustom(strings.Join([]string{
+		"http://slow:secretpass@198.51.100.1:8080",
+		"http://198.51.100.2:8080",
+		"socks5://198.51.100.3:1080",
+		"http://198.51.100.4:8080",
+	}, "\n"), "http")
+
+	mgr.mu.Lock()
+	mgr.custom.items[0].entry.Alive = true
+	mgr.custom.items[0].entry.LatencyMS = 100
+	mgr.custom.items[1].entry.Alive = true
+	mgr.custom.items[1].entry.LatencyMS = 500
+	mgr.custom.items[2].entry.Alive = true
+	mgr.custom.items[2].entry.LatencyMS = 200
+	mgr.custom.items[3].entry.Alive = false // dead, excluded
+	mgr.mu.Unlock()
+
+	lines, omitted := mgr.ExportAlive()
+	if omitted != 1 {
+		t.Fatalf("expected 1 omitted auth proxy, got %d", omitted)
+	}
+	if len(lines) != 2 || lines[0] != "socks5://198.51.100.3:1080" || lines[1] != "http://198.51.100.2:8080" {
+		t.Fatalf("unexpected ExportAlive lines: %+v", lines)
+	}
+	for _, line := range lines {
+		if strings.Contains(line, "secretpass") || strings.Contains(line, "slow") || strings.Contains(line, "@") {
+			t.Fatalf("ExportAlive leaked credentials: %q", line)
+		}
+	}
+}
+
+func TestDualTargetPerTargetTimeoutBudget(t *testing.T) {
+	var targetDelay atomic.Int64
+	targetDelay.Store(int64(80 * time.Millisecond))
+
+	factory := func(proxy *model.ProxyEntry, timeout time.Duration) (*http.Client, error) {
+		return &http.Client{
+			Timeout: timeout,
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				delay := time.Duration(targetDelay.Load())
+				select {
+				case <-time.After(delay):
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     make(http.Header),
+						Body:       io.NopCloser(strings.NewReader("ok fragment telegram")),
+					}, nil
+				case <-req.Context().Done():
+					return nil, req.Context().Err()
+				}
+			}),
+		}, nil
+	}
+
+	mgr := NewManager(factory)
+	mgr.SetMode(model.ProxyModeCustom)
+	mgr.LoadCustom("http://198.51.100.9:8080", "http")
+
+	// Two sequential 80ms targets each fit inside a 120ms per-target budget -> alive.
+	stats := mgr.HealthCheckTargets(context.Background(), []string{
+		"https://fragment.com/stars/buy",
+		"https://t.me",
+	}, 5, 120*time.Millisecond, nil)
+	if stats.Alive != 1 {
+		t.Fatalf("expected per-target 120ms timeout to accept 2x80ms proxy, got stats=%+v", stats)
+	}
+
+	// A single 180ms target exceeds the 120ms per-target budget -> dead.
+	targetDelay.Store(int64(180 * time.Millisecond))
+	stats = mgr.HealthCheckTargets(context.Background(), []string{
+		"https://fragment.com/stars/buy",
+		"https://t.me",
+	}, 5, 120*time.Millisecond, nil)
+	if stats.Alive != 0 {
+		t.Fatalf("expected per-target 120ms timeout to reject 180ms target, got stats=%+v", stats)
+	}
+}
+
+func TestHealthCheckInProgressGuardsAndFailedLatencyPreserved(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var hits atomic.Int32
+
+	factory := func(proxy *model.ProxyEntry, timeout time.Duration) (*http.Client, error) {
+		return &http.Client{
+			Timeout: timeout,
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if hits.Add(1) == 1 {
+					close(started)
+				}
+				<-release
+				return &http.Response{
+					StatusCode: http.StatusInternalServerError,
+					Body:       http.NoBody,
+					Header:     make(http.Header),
+				}, nil
+			}),
+		}, nil
+	}
+
+	mgr := NewManager(factory)
+	mgr.SetMode(model.ProxyModeCustom)
+	mgr.LoadCustom("http://198.51.100.50:8080", "http")
+	// Seed known latency to verify failed probe does NOT overwrite it.
+	mgr.mu.Lock()
+	mgr.custom.items[0].entry.LatencyMS = 777
+	mgr.mu.Unlock()
+
+	done := make(chan model.ProxyStats, 1)
+	go func() {
+		done <- mgr.HealthCheck(context.Background(), "http://127.0.0.1:1", 10, 2*time.Second, nil)
+	}()
+
+	<-started
+	if !mgr.IsChecking() {
+		t.Fatal("expected IsChecking()=true during active health check")
+	}
+	if _, _, _, err := mgr.FetchGitHub(context.Background(), nil); !errors.Is(err, ErrHealthCheckInProgress) {
+		t.Fatalf("expected ErrHealthCheckInProgress from FetchGitHub, got %v", err)
+	}
+	if p, r, d := mgr.LoadCustom("http://198.51.100.99:8080", "http"); p != 0 || r != 0 || d != 0 {
+		t.Fatalf("expected LoadCustom ignored during health check, got %d/%d/%d", p, r, d)
+	}
+	mgr.SetMode(model.ProxyModeDirect)
+	if mgr.Mode() != model.ProxyModeCustom {
+		t.Fatalf("expected SetMode ignored during health check, got %s", mgr.Mode())
+	}
+
+	close(release)
+	final := <-done
+	if mgr.IsChecking() {
+		t.Fatal("expected IsChecking()=false after health check completes")
+	}
+	if final.Sample[0].LatencyMS != 777 {
+		t.Fatalf("failed probe overwrote LatencyMS: got %d, want 777", final.Sample[0].LatencyMS)
+	}
+}
+
+func TestDefaultHTTPClientFactorySanitizesError(t *testing.T) {
+	p := &model.ProxyEntry{
+		Raw:      "http://alice:supersecret@bad%ZZhost:8080",
+		Scheme:   "http",
+		Host:     "bad%ZZhost",
+		Port:     8080,
+		Username: "alice",
+		Password: "supersecret",
+		Display:  "http://***@bad%ZZhost:8080",
+	}
+	_, err := defaultHTTPClientFactory(p, time.Second)
+	if err == nil {
+		t.Fatal("expected error for malformed proxy URL")
+	}
+	if strings.Contains(err.Error(), "supersecret") || strings.Contains(err.Error(), "alice") {
+		t.Fatalf("error leaked credentials: %v", err)
+	}
 }

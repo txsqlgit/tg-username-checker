@@ -59,9 +59,16 @@ func ParseFragmentNFTResponse(httpStatus int, body string, username string) (nft
 		return "UNKNOWN", snippet
 	}
 
-	nameMatch := normalizedUser != "" && strings.EqualFold(strings.TrimSpace(meta.Name), "@"+normalizedUser)
+	trimmedName := strings.TrimSpace(meta.Name)
+	nameMatch := normalizedUser != "" && strings.EqualFold(trimmedName, "@"+normalizedUser)
 	refMatch := strings.Contains(strings.ToLower(meta.Image+meta.Description), "nft.fragment.com")
-	if nameMatch || refMatch {
+	if trimmedName != "" {
+		if nameMatch {
+			return "MINTED", "коллекционный TON NFT"
+		}
+		return "UNKNOWN", "unrecognized nft.fragment.com JSON payload"
+	}
+	if refMatch {
 		return "MINTED", "коллекционный TON NFT"
 	}
 

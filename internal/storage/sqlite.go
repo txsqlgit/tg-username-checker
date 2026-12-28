@@ -30,6 +30,8 @@ CREATE TABLE IF NOT EXISTS results (
 );
 CREATE INDEX IF NOT EXISTS idx_results_status ON results(status);
 CREATE INDEX IF NOT EXISTS idx_results_session_id ON results(session_id);
+CREATE INDEX IF NOT EXISTS idx_results_checked_at ON results(checked_at DESC, username ASC);
+CREATE INDEX IF NOT EXISTS idx_results_status_checked_at ON results(status, checked_at DESC, username ASC);
 `
 
 // Store persists username check results in a pure-Go SQLite database.
@@ -48,7 +50,7 @@ func Open(dbPath string) (*Store, error) {
 	if trimmed != ":memory:" && !strings.HasPrefix(trimmed, "file:") {
 		dir := filepath.Dir(trimmed)
 		if dir != "" && dir != "." {
-			if err := os.MkdirAll(dir, 0o755); err != nil {
+			if err := os.MkdirAll(dir, 0o700); err != nil {
 				return nil, fmt.Errorf("storage: create db dir: %w", err)
 			}
 		}
@@ -85,7 +87,8 @@ func Open(dbPath string) (*Store, error) {
 	return &Store{db: db}, nil
 }
 
-// ClearAll deletes all rows from results and returns the number of removed rows.
+// ClearAll deletes all rows from results, returns the number of removed rows,
+// and runs a best-effort WAL truncate checkpoint to reclaim disk space.
 func (s *Store) ClearAll(ctx context.Context) (int64, error) {
 	res, err := s.db.ExecContext(ctx, `DELETE FROM results`)
 	if err != nil {
@@ -95,6 +98,8 @@ func (s *Store) ClearAll(ctx context.Context) (int64, error) {
 	if err != nil {
 		return 0, fmt.Errorf("storage: clear all rows affected: %w", err)
 	}
+	// Best-effort checkpoint so SQLite WAL shrinks after bulk deletes.
+	_, _ = s.db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE);`)
 	return affected, nil
 }
 
@@ -278,9 +283,154 @@ func (s *Store) FilterUnchecked(ctx context.Context, usernames []string) ([]stri
 	return unchecked, skipped, nil
 }
 
+// UpsertBatch inserts or replaces multiple check results in a single SQLite
+// transaction (intended for bulk invalid rows and similar batch writes).
+func (s *Store) UpsertBatch(ctx context.Context, results []model.CheckResult) error {
+	if len(results) == 0 {
+		return nil
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("storage: upsert batch begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	const q = `
+INSERT INTO results (
+	username, status, details, http_status, proxy_used, latency_ms, is_four_char, checked_at, session_id
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(username) DO UPDATE SET
+	status = excluded.status,
+	details = excluded.details,
+	http_status = excluded.http_status,
+	proxy_used = excluded.proxy_used,
+	latency_ms = excluded.latency_ms,
+	is_four_char = excluded.is_four_char,
+	checked_at = excluded.checked_at,
+	session_id = excluded.session_id
+`
+	stmt, err := tx.PrepareContext(ctx, q)
+	if err != nil {
+		return fmt.Errorf("storage: upsert batch prepare: %w", err)
+	}
+	defer func() { _ = stmt.Close() }()
+
+	for _, res := range results {
+		username := normalizeUsername(res.Username)
+		if username == "" {
+			return errors.New("storage: empty username")
+		}
+		isFourChar := 0
+		if res.IsFourChar {
+			isFourChar = 1
+		}
+		if _, err := stmt.ExecContext(
+			ctx,
+			username,
+			string(res.Status),
+			res.Details,
+			res.HTTPStatus,
+			res.ProxyUsed,
+			res.LatencyMS,
+			isFourChar,
+			res.CheckedAt,
+			"",
+		); err != nil {
+			return fmt.Errorf("storage: upsert batch %q: %w", username, err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("storage: upsert batch commit: %w", err)
+	}
+	return nil
+}
+
+// GetCheckedSet loads all stored lowercase usernames in a single SQL query for
+// O(1) duplicate/skip lookups during username generation.
+func (s *Store) GetCheckedSet(ctx context.Context) (map[string]struct{}, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT username FROM results`)
+	if err != nil {
+		return nil, fmt.Errorf("storage: get checked set: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	set := make(map[string]struct{})
+	for rows.Next() {
+		var u string
+		if err := rows.Scan(&u); err != nil {
+			return nil, fmt.Errorf("storage: get checked set scan: %w", err)
+		}
+		set[u] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("storage: get checked set rows: %w", err)
+	}
+	return set, nil
+}
+
+// GetUsernamesByStatuses returns all usernames matching any of the provided
+// statuses, ordered by checked_at DESC, username ASC.
+func (s *Store) GetUsernamesByStatuses(ctx context.Context, statuses []model.Status) ([]string, error) {
+	if len(statuses) == 0 {
+		return []string{}, nil
+	}
+
+	unique := make([]string, 0, len(statuses))
+	seen := make(map[string]struct{}, len(statuses))
+	for _, st := range statuses {
+		norm := strings.ToUpper(strings.TrimSpace(string(st)))
+		if norm == "" {
+			continue
+		}
+		if _, ok := seen[norm]; ok {
+			continue
+		}
+		seen[norm] = struct{}{}
+		unique = append(unique, norm)
+	}
+	if len(unique) == 0 {
+		return []string{}, nil
+	}
+
+	placeholders := strings.Repeat("?,", len(unique))
+	placeholders = placeholders[:len(placeholders)-1]
+	args := make([]any, len(unique))
+	for i, st := range unique {
+		args[i] = st
+	}
+
+	q := `SELECT username FROM results WHERE status IN (` + placeholders + `) ORDER BY checked_at DESC, username ASC`
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, fmt.Errorf("storage: get usernames by statuses: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := make([]string, 0)
+	for rows.Next() {
+		var u string
+		if err := rows.Scan(&u); err != nil {
+			return nil, fmt.Errorf("storage: get usernames by statuses scan: %w", err)
+		}
+		out = append(out, u)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("storage: get usernames by statuses rows: %w", err)
+	}
+	return out, nil
+}
+
 // Query returns paginated results filtered by optional status and username substring,
 // along with the total matching count. SQL LIKE wildcards (% and _) are escaped literally.
 func (s *Store) Query(ctx context.Context, statusFilter, searchQuery string, limit, offset int) ([]model.CheckResult, int, error) {
+	return s.QuerySorted(ctx, statusFilter, searchQuery, "checked_at", "desc", limit, offset)
+}
+
+// QuerySorted returns paginated, filtered results ordered by a strict allowlisted
+// sort column ("username", "status", "latency", "checked_at") and direction ("asc", "desc").
+func (s *Store) QuerySorted(ctx context.Context, statusFilter, searchQuery, sortBy, sortDir string, limit, offset int) ([]model.CheckResult, int, error) {
 	if limit <= 0 {
 		limit = 500
 	}
@@ -314,10 +464,11 @@ func (s *Store) Query(ctx context.Context, statusFilter, searchQuery string, lim
 		return nil, 0, fmt.Errorf("storage: query count: %w", err)
 	}
 
+	orderClause := buildOrderClause(sortBy, sortDir)
 	selectQuery := `
 SELECT username, status, details, http_status, proxy_used, latency_ms, is_four_char, checked_at
 FROM results` + whereClause + `
-ORDER BY checked_at DESC, username ASC
+ORDER BY ` + orderClause + `
 LIMIT ? OFFSET ?`
 	selectArgs := append(append([]any{}, args...), limit, offset)
 
@@ -326,6 +477,26 @@ LIMIT ? OFFSET ?`
 		return nil, 0, fmt.Errorf("storage: query rows: %w", err)
 	}
 	return items, total, nil
+}
+
+func buildOrderClause(sortBy, sortDir string) string {
+	dir := "DESC"
+	if strings.EqualFold(strings.TrimSpace(sortDir), "asc") {
+		dir = "ASC"
+	}
+
+	switch strings.ToLower(strings.TrimSpace(sortBy)) {
+	case "username":
+		return "username " + dir
+	case "status":
+		return "status " + dir + ", username ASC"
+	case "latency", "latency_ms":
+		return "latency_ms " + dir + ", username ASC"
+	case "checked_at":
+		return "checked_at " + dir + ", username ASC"
+	default:
+		return "checked_at DESC, username ASC"
+	}
 }
 
 // GetAll returns all stored results ordered by checked_at DESC, username ASC.

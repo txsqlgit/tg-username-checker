@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -242,7 +243,7 @@ func ParseTmeChannelResponse(httpStatus int, location string, body string, reque
 			return "ERROR", "подозрительный редирект t.me/s/"
 		}
 		sameScheme := strings.EqualFold(locURL.Scheme, reqURL.Scheme)
-		sameHost := strings.EqualFold(locURL.Host, reqURL.Host)
+		sameHost := normalizeURLHost(locURL) == normalizeURLHost(reqURL)
 		locPath := strings.TrimRight(locURL.Path, "/")
 		if sameScheme && sameHost && strings.EqualFold(locPath, "/"+normalizedUser) {
 			return "EMPTY", "нет публичного канала"
@@ -316,6 +317,17 @@ func extractMetaContent(body, propertyName string) string {
 		return strings.TrimSpace(html.UnescapeString(cm[1]))
 	}
 	return ""
+}
+
+func normalizeURLHost(u *url.URL) string {
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	port := u.Port()
+	if port == "" ||
+		(strings.EqualFold(u.Scheme, "https") && port == "443") ||
+		(strings.EqualFold(u.Scheme, "http") && port == "80") {
+		return host
+	}
+	return net.JoinHostPort(host, port)
 }
 
 func truncateRunes(s string, maxChars int) string {

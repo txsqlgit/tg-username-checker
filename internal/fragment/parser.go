@@ -28,11 +28,14 @@ var (
 	reHeaderStatus = regexp.MustCompile(`(?is)<[a-z0-9]+\b[^>]*class\s*=\s*["'][^"']*\btm-section-header-status\b[^"']*\b(tm-status-(?:avail|taken|unavail|banned))\b[^"']*["'][^>]*>(.*?)</[a-z0-9]+>`)
 	reHeaderStatusRev = regexp.MustCompile(`(?is)<[a-z0-9]+\b[^>]*class\s*=\s*["'][^"']*\b(tm-status-(?:avail|taken|unavail|banned))\b[^"']*\btm-section-header-status\b[^"']*["'][^>]*>(.*?)</[a-z0-9]+>`)
 	reAnyStatus    = regexp.MustCompile(`(?is)<[a-z0-9]+\b[^>]*class\s*=\s*["'][^"']*\b(tm-status-(?:avail|taken|unavail|banned))\b[^"']*["'][^>]*>(.*?)</[a-z0-9]+>`)
-	reTags         = regexp.MustCompile(`(?is)<(?:script|style)[^>]*>.*?</(?:script|style)>|<[^>]+>`)
-	reTableStart   = regexp.MustCompile(`(?is)<table\b`)
-	reTableRow     = regexp.MustCompile(`(?is)<tr\b[^>]*>.*?</tr>`)
-	reDataLater    = regexp.MustCompile(`(?is)\bdata-later\s*=\s*(?:["']\s*1\s*["']|1(?:\s|>|/))`)
-	reWhitespace   = regexp.MustCompile(`\s+`)
+	reTags             = regexp.MustCompile(`(?is)<(?:script|style)[^>]*>.*?</(?:script|style)>|<[^>]+>`)
+	reTableStart       = regexp.MustCompile(`(?is)<table\b`)
+	reTableRow         = regexp.MustCompile(`(?is)<tr\b[^>]*>.*?</tr>`)
+	reTableRowOpen     = regexp.MustCompile(`(?is)^<tr\b[^>]*>`)
+	reDataUsernameAttr = regexp.MustCompile(`(?is)\bdata-username\s*=\s*["']@([^"']+)["']`)
+	reUsernameHrefAttr = regexp.MustCompile(`(?i)\bhref\s*=\s*["']/username/([^"'?#/]+)/?["'?#]`)
+	reDataLater        = regexp.MustCompile(`(?is)\bdata-later\s*=\s*(?:["']\s*1\s*["']|1(?:\s|>|/))`)
+	reWhitespace       = regexp.MustCompile(`\s+`)
 )
 
 type statusMatch struct {
@@ -168,22 +171,23 @@ func extractExactUserRow(body, username string) (string, bool) {
 	if username == "" {
 		return "", false
 	}
-	quoted := regexp.QuoteMeta(username)
-	dataAttrRe, err := regexp.Compile(`(?is)<tr\b[^>]*\bdata-username\s*=\s*["']@` + quoted + `["'][^>]*>.*?</tr>`)
-	if err == nil {
-		if row := dataAttrRe.FindString(body); row != "" {
+	rows := reTableRow.FindAllString(body, -1)
+	if len(rows) == 0 {
+		return "", false
+	}
+	for _, row := range rows {
+		openTag := reTableRowOpen.FindString(row)
+		if m := reDataUsernameAttr.FindStringSubmatch(openTag); len(m) >= 2 && strings.EqualFold(m[1], username) {
 			return row, true
 		}
 	}
 	// Fallback for /?query= redirects where non-Unavailable rows (Taken/Sold/Auction)
-	// omit data-username="@{u}" and link via href="/username/{u}".
-	hrefRe, err := regexp.Compile(`(?i)\bhref\s*=\s*["']/username/` + quoted + `["'?#]`)
-	if err != nil {
-		return "", false
-	}
-	for _, row := range reTableRow.FindAllString(body, -1) {
-		if hrefRe.MatchString(row) {
-			return row, true
+	// omit data-username="@{u}" and link via href="/username/{u}" (with optional trailing slash).
+	for _, row := range rows {
+		for _, m := range reUsernameHrefAttr.FindAllStringSubmatch(row, -1) {
+			if len(m) >= 2 && strings.EqualFold(m[1], username) {
+				return row, true
+			}
 		}
 	}
 	return "", false

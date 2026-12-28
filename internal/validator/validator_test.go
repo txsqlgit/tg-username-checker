@@ -19,6 +19,26 @@ func TestCleanInput(t *testing.T) {
 	}
 }
 
+func TestCleanInputURLs(t *testing.T) {
+	raw := strings.Join([]string{
+		"https://t.me/Durov",
+		"http://t.me/durov/",
+		"t.me/news?start=123",
+		"telegram.me/Crypto/?ref=abc#top",
+		"https://telegram.me/@BotName/",
+		"https://fragment.com/username/TonCoin",
+		"http://fragment.com/username/toncoin/?foo=bar",
+		"fragment.com/username/Abcd/",
+		"https://t.me/",
+		"foo?bar",
+	}, "\n")
+	got := CleanInput(raw)
+	want := []string{"durov", "news", "crypto", "botname", "toncoin", "abcd", "foo?bar"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("CleanInput(URLs) = %v, want %v", got, want)
+	}
+}
+
 func TestValidateBoundaries(t *testing.T) {
 	tests := []struct {
 		name         string

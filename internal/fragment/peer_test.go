@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -373,9 +374,9 @@ func TestCheckUsernameDeepWithPeer_SevenStagesAndSuffixes(t *testing.T) {
 	defer mockProxy.Close()
 
 	ph, pp := splitHostPortMust(t, mockProxy.Listener.Addr().String())
-	client, err := NewHTTPClient(&model.ProxyEntry{Scheme: "http", Host: ph, Port: pp}, 5*time.Second)
+	client, err := newHTTPClient(&model.ProxyEntry{Scheme: "http", Host: ph, Port: pp}, 5*time.Second, true)
 	if err != nil {
-		t.Fatalf("NewHTTPClient: %v", err)
+		t.Fatalf("newHTTPClient: %v", err)
 	}
 	defer client.CloseIdleConnections()
 
@@ -454,5 +455,212 @@ func TestCheckUsernameDeepWithPeer_SevenStagesAndSuffixes(t *testing.T) {
 	}
 	if proxyPeerHits.Load() == 0 {
 		t.Fatal("expected Stage 5-7 peer/oracle requests to route via proxy")
+	}
+}
+
+func TestPeerSessionSingleflightAndCookieHardening(t *testing.T) {
+	var bootCalls atomic.Int32
+	var redirHits atomic.Int32
+
+	evilSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		redirHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer evilSrv.Close()
+
+	fragSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/stars/buy":
+			bootCalls.Add(1)
+			time.Sleep(60 * time.Millisecond)
+			// Deleted + expired cookies must be ignored; last valid cookie wins.
+			http.SetCookie(w, &http.Cookie{Name: "stel_ssid", Value: "deleted", MaxAge: -1, Path: "/"})
+			http.SetCookie(w, &http.Cookie{Name: "stel_ssid", Value: "stale_valid_1", Path: "/"})
+			http.SetCookie(w, &http.Cookie{Name: "stel_ssid", Value: "fresh_valid_2", Path: "/"})
+			http.SetCookie(w, &http.Cookie{Name: "stel_ssid", Value: "expired_3", Expires: time.Now().Add(-time.Hour), Path: "/"})
+			_, _ = w.Write([]byte(`"apiUrl":"\/api?hash=1111222233334444"`))
+		case "/api":
+			if r.Header.Get("Cookie") != "stel_ssid=fresh_valid_2" {
+				t.Errorf("expected last valid stel_ssid cookie, got %q", r.Header.Get("Cookie"))
+			}
+			_, _ = w.Write([]byte(`{"error":"No Telegram users found."}`))
+		}
+	}))
+	defer fragSrv.Close()
+
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, evilSrv.URL+"/poison", http.StatusFound)
+	}))
+	defer redirSrv.Close()
+
+	client := &http.Client{Timeout: 5 * time.Second}
+	sess := &PeerSession{}
+
+	// 1. Bootstrap must NOT follow redirects.
+	_, _, st, _, code, err := bootstrapPeerSession(context.Background(), client, redirSrv.URL)
+	if err != nil || st != "ERROR" || code != 302 {
+		t.Fatalf("redirect bootstrap -> st=%q code=%d err=%v, want ERROR 302", st, code, err)
+	}
+	if redirHits.Load() != 0 {
+		t.Fatalf("bootstrap followed redirect (%d hits)", redirHits.Load())
+	}
+
+	// 2. Concurrent cold-start workers deduplicate to exactly 1 /stars/buy call.
+	var wg sync.WaitGroup
+	for i := 0; i < 12; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			got, _, _, err := CheckFragmentPeer(context.Background(), client, sess, fragSrv.URL, "freehandle")
+			if err != nil || got != "EMPTY" {
+				t.Errorf("concurrent peer call -> got=%q err=%v", got, err)
+			}
+		}()
+	}
+	wg.Wait()
+	if got := bootCalls.Load(); got != 1 {
+		t.Fatalf("singleflight failed: /stars/buy called %d times, want 1", got)
+	}
+
+	// 3. Waiter respects context cancellation while leader is refreshing.
+	sess.invalidate("1111222233334444", "fresh_valid_2")
+	sess.mu.Lock()
+	sess.refreshing = true
+	sess.refreshCh = make(chan struct{})
+	ch := sess.refreshCh
+	sess.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	_, _, _, _, _, waitErr := sess.acquireSession(ctx, client, fragSrv.URL)
+	if waitErr == nil {
+		t.Fatal("expected canceled waiter error")
+	}
+	sess.mu.Lock()
+	sess.refreshing = false
+	sess.refreshCh = nil
+	close(ch)
+	sess.mu.Unlock()
+}
+
+func TestFastFailClosedOrder_OpportunisticWarmup_AndConcurrentTmeNFT(t *testing.T) {
+	var bootCalls, tmeHits, nftHits, offerHits atomic.Int32
+	var tmeEntered, nftEntered atomic.Int32
+	bothInFlight := make(chan struct{})
+
+	fragSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/stars/buy":
+			bootCalls.Add(1)
+			http.SetCookie(w, &http.Cookie{Name: "stel_ssid", Value: "warm_ssid_1234", Path: "/"})
+			_, _ = w.Write([]byte(`"apiUrl":"\/api?hash=abcdef1234567890"`))
+		case "/api":
+			if r.Header.Get("Cookie") != "stel_ssid=warm_ssid_1234" {
+				_, _ = w.Write([]byte(`{"error":"Bad request"}`))
+				return
+			}
+			_ = r.ParseForm()
+			switch r.FormValue("method") {
+			case "searchStarsRecipient":
+				if r.FormValue("query") == "stage5hit" {
+					_, _ = w.Write([]byte(`{"ok":true,"found":{"name":"Hit","recipient":"r1"}}`))
+					return
+				}
+				_, _ = w.Write([]byte(`{"error":"No Telegram users found."}`))
+			case "getOwnersHistory":
+				if r.FormValue("username") == "stage6hit" {
+					_, _ = w.Write([]byte(`{"error":"Auction invalid"}`))
+					return
+				}
+				_, _ = w.Write([]byte(`{"error":"Auction not found"}`))
+			case "initOfferRequest":
+				offerHits.Add(1)
+				_, _ = w.Write([]byte(`{"error":"You can&#39;t make an offer for this username at the moment."}`))
+			}
+		default:
+			time.Sleep(15 * time.Millisecond)
+			http.SetCookie(w, &http.Cookie{Name: "stel_ssid", Value: "warm_ssid_1234", Path: "/"})
+			_, _ = w.Write([]byte(`<span class="tm-section-header-status tm-status-unavail">Unavailable</span><script>var u="\/api?hash=abcdef1234567890";</script>`))
+		}
+	}))
+	defer fragSrv.Close()
+
+	tmeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tmeHits.Add(1)
+		if strings.HasPrefix(r.URL.Path, "/s/") {
+			http.Redirect(w, r, "/"+strings.TrimPrefix(r.URL.Path, "/s/"), http.StatusFound)
+			return
+		}
+		if tmeEntered.Add(1) == 1 && nftEntered.Load() >= 1 {
+			select {
+			case <-bothInFlight:
+			default:
+				close(bothInFlight)
+			}
+		}
+		select {
+		case <-bothInFlight:
+		case <-time.After(150 * time.Millisecond):
+		}
+		u := strings.TrimPrefix(r.URL.Path, "/")
+		_, _ = w.Write([]byte(`<meta name="robots" content="noindex, nofollow"><i class="tgme_icon_user"></i>If you have Telegram, you can contact @` + u))
+	}))
+	defer tmeSrv.Close()
+
+	nftSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		nftHits.Add(1)
+		if nftEntered.Add(1) == 1 && tmeEntered.Load() >= 1 {
+			select {
+			case <-bothInFlight:
+			default:
+				close(bothInFlight)
+			}
+		}
+		select {
+		case <-bothInFlight:
+		case <-time.After(150 * time.Millisecond):
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer nftSrv.Close()
+
+	client := &http.Client{Timeout: 5 * time.Second}
+	sess := &PeerSession{}
+
+	// Stage 5 hit must skip t.me, nft.fragment.com, Stage 7, AND /stars/buy (opportunistic Stage 1 warm-up).
+	r5 := CheckUsernameDeepWithPeer(context.Background(), client, sess, fragSrv.URL, tmeSrv.URL, nftSrv.URL, fragSrv.URL, "stage5hit", false)
+	if r5.Status != model.StatusTaken {
+		t.Fatalf("stage5hit -> %+v", r5)
+	}
+	if bootCalls.Load() != 0 || tmeHits.Load() != 0 || nftHits.Load() != 0 || offerHits.Load() != 0 {
+		t.Fatalf("expected 0 boot/tme/nft/offer hits on stage5hit, got boot=%d tme=%d nft=%d offer=%d", bootCalls.Load(), tmeHits.Load(), nftHits.Load(), offerHits.Load())
+	}
+
+	// Stage 6 hit also skips t.me, nft.fragment.com, and Stage 7.
+	r6 := CheckUsernameDeepWithPeer(context.Background(), client, sess, fragSrv.URL, tmeSrv.URL, nftSrv.URL, fragSrv.URL, "stage6hit", false)
+	if r6.Status != model.StatusBlocked || !IsFragmentOracleBlockedDetails(r6.Details) {
+		t.Fatalf("stage6hit -> %+v", r6)
+	}
+	if tmeHits.Load() != 0 || nftHits.Load() != 0 || offerHits.Load() != 0 {
+		t.Fatalf("expected 0 tme/nft/offer hits on stage6hit, got tme=%d nft=%d offer=%d", tmeHits.Load(), nftHits.Load(), offerHits.Load())
+	}
+
+	// Survivor verifies t.me and nft run concurrently + Stage1LatencyMS < total LatencyMS.
+	rOK := CheckUsernameDeepWithPeer(context.Background(), client, sess, fragSrv.URL, tmeSrv.URL, nftSrv.URL, fragSrv.URL, "zqxwvk94821m", false)
+	if rOK.Status != model.StatusAvailable || !strings.Contains(rOK.Details, "Проверено 7 этапов") {
+		t.Fatalf("survivor -> %+v", rOK)
+	}
+	select {
+	case <-bothInFlight:
+	default:
+		t.Fatal("expected Stage 2 (t.me) and Stage 4 (nft.fragment.com) to run concurrently")
+	}
+	if bootCalls.Load() != 0 {
+		t.Fatalf("opportunistic Stage 1 warm-up failed: /stars/buy called %d times", bootCalls.Load())
+	}
+	if offerHits.Load() != 1 {
+		t.Fatalf("expected Stage 7 called once for survivor, got %d", offerHits.Load())
+	}
+	if rOK.Stage1LatencyMS <= 0 {
+		t.Fatalf("expected Stage1LatencyMS > 0, got %d", rOK.Stage1LatencyMS)
 	}
 }

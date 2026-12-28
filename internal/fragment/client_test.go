@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -174,7 +175,8 @@ func TestSOCKS4aHandshakeAndCancel(t *testing.T) {
 		_, _ = io.Copy(io.Discard, conn)
 	}()
 
-	d := newSOCKS4Dialer(ln.Addr().String(), "myuser", nil, 2*time.Second)
+	ks := newKillSwitchDialerWithPolicy(ln.Addr().String(), 2*time.Second, false, true)
+	d := newSOCKS4Dialer(ln.Addr().String(), "myuser", ks, 2*time.Second)
 	conn, err := d.DialContext(context.Background(), "tcp", "example.com:443")
 	if err != nil {
 		t.Fatalf("DialContext failed: %v", err)
@@ -216,7 +218,8 @@ func TestSOCKS4aHandshakeAndCancel(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
 	defer cancel()
-	dHang := newSOCKS4Dialer(lnHang.Addr().String(), "", nil, 5*time.Second)
+	ksHang := newKillSwitchDialerWithPolicy(lnHang.Addr().String(), 5*time.Second, false, true)
+	dHang := newSOCKS4Dialer(lnHang.Addr().String(), "", ksHang, 5*time.Second)
 	start := time.Now()
 	if _, err := dHang.DialContext(ctx, "tcp", "198.51.100.2:443"); err == nil {
 		t.Fatal("expected context deadline error")
@@ -339,9 +342,9 @@ func TestHTTPProxy_RedirectTraversesProxyWithZeroDirectHits(t *testing.T) {
 	defer mockProxy.Close()
 
 	ph, pp := splitHostPortMust(t, mockProxy.Listener.Addr().String())
-	client, err := NewHTTPClient(&model.ProxyEntry{Scheme: "http", Host: ph, Port: pp}, 5*time.Second)
+	client, err := newHTTPClient(&model.ProxyEntry{Scheme: "http", Host: ph, Port: pp}, 5*time.Second, true)
 	if err != nil {
-		t.Fatalf("NewHTTPClient: %v", err)
+		t.Fatalf("newHTTPClient: %v", err)
 	}
 	defer client.CloseIdleConnections()
 
@@ -441,9 +444,9 @@ func TestSOCKS5Proxy_RemoteDomainATYP03AndRedirect(t *testing.T) {
 	}()
 
 	ph, pp := splitHostPortMust(t, ln.Addr().String())
-	client, err := NewHTTPClient(&model.ProxyEntry{Scheme: "socks5", Host: ph, Port: pp}, 5*time.Second)
+	client, err := newHTTPClient(&model.ProxyEntry{Scheme: "socks5", Host: ph, Port: pp}, 5*time.Second, true)
 	if err != nil {
-		t.Fatalf("NewHTTPClient(socks5): %v", err)
+		t.Fatalf("newHTTPClient(socks5): %v", err)
 	}
 	defer client.CloseIdleConnections()
 
@@ -536,9 +539,9 @@ func TestSOCKS4aProxy_RemoteHostnameAndTunnel(t *testing.T) {
 	}()
 
 	ph, pp := splitHostPortMust(t, ln.Addr().String())
-	client, err := NewHTTPClient(&model.ProxyEntry{Scheme: "socks4a", Host: ph, Port: pp, Username: "u1"}, 5*time.Second)
+	client, err := newHTTPClient(&model.ProxyEntry{Scheme: "socks4a", Host: ph, Port: pp, Username: "u1"}, 5*time.Second, true)
 	if err != nil {
-		t.Fatalf("NewHTTPClient(socks4a): %v", err)
+		t.Fatalf("newHTTPClient(socks4a): %v", err)
 	}
 	defer client.CloseIdleConnections()
 
@@ -570,6 +573,7 @@ func TestDeadProxy_ZeroDirectHits(t *testing.T) {
 	ph, pp := splitHostPortMust(t, deadLn.Addr().String())
 	_ = deadLn.Close()
 
+	// Production NewHTTPClient must block loopback before even connecting.
 	for _, scheme := range []string{"http", "socks4a", "socks5"} {
 		client, err := NewHTTPClient(&model.ProxyEntry{Scheme: scheme, Host: ph, Port: pp}, 2*time.Second)
 		if err != nil {
@@ -577,11 +581,106 @@ func TestDeadProxy_ZeroDirectHits(t *testing.T) {
 		}
 		res := CheckUsername(context.Background(), client, target.URL, "durov", false)
 		client.CloseIdleConnections()
-		if res.Status != model.StatusError {
-			t.Fatalf("dead %s proxy status = %v, want ERROR", scheme, res.Status)
+		if res.Status != model.StatusError || !strings.Contains(res.Details, errProxySSRFBlocked.Error()) {
+			t.Fatalf("prod %s proxy loopback status = %v details=%q, want SSRF blocked", scheme, res.Status, res.Details)
 		}
 	}
 	if directHits.Load() != 0 {
 		t.Fatalf("LEAK: dead proxies hit target directly %d times", directHits.Load())
+	}
+}
+
+func TestKillSwitchDialer_SSRFPipelinePolicy(t *testing.T) {
+	alwaysBlocked := []string{
+		"127.0.0.1",
+		"::1",
+		"::ffff:127.0.0.1",
+		"0.0.0.0",
+		"0.0.0.1",
+		"::",
+		"169.254.169.254",
+		"fe80::1",
+		"224.0.0.1",
+		"ff02::1",
+		"255.255.255.255",
+		"100.64.0.1",
+		"100.100.100.200",
+		"64:ff9b::127.0.0.1",
+		"fd00:ec2::254",
+	}
+	for _, raw := range alwaysBlocked {
+		ip := netip.MustParseAddr(raw)
+		if err := checkDialIPAllowed(ip, false); !errors.Is(err, errProxySSRFBlocked) {
+			t.Errorf("ip %s (custom) should be blocked, got %v", raw, err)
+		}
+		if err := checkDialIPAllowed(ip, true); !errors.Is(err, errProxySSRFBlocked) {
+			t.Errorf("ip %s (public) should be blocked, got %v", raw, err)
+		}
+	}
+
+	privateIPs := []string{"10.0.0.5", "172.16.0.1", "192.168.1.10", "fd00::1"}
+	for _, raw := range privateIPs {
+		ip := netip.MustParseAddr(raw)
+		if err := checkDialIPAllowed(ip, true); !errors.Is(err, errProxySSRFBlocked) {
+			t.Errorf("private ip %s must be blocked for public feeds, got %v", raw, err)
+		}
+		if err := checkDialIPAllowed(ip, false); err != nil {
+			t.Errorf("private ip %s should be allowed for custom proxies, got %v", raw, err)
+		}
+	}
+
+	for _, raw := range []string{"1.1.1.1", "8.8.8.8", "198.51.100.10", "2606:4700:4700::1111"} {
+		ip := netip.MustParseAddr(raw)
+		if err := checkDialIPAllowed(ip, true); err != nil {
+			t.Errorf("public ip %s unexpectedly blocked: %v", raw, err)
+		}
+	}
+
+	// Verify PublicFeed wires blockPrivate=true in production NewHTTPClient.
+	pubClient, err := NewHTTPClient(&model.ProxyEntry{
+		Scheme:     "http",
+		Host:       "192.168.1.10",
+		Port:       8080,
+		PublicFeed: true,
+	}, 2*time.Second)
+	if err != nil {
+		t.Fatalf("NewHTTPClient(public private): %v", err)
+	}
+	tr := pubClient.Transport.(*http.Transport)
+	if _, err := tr.DialContext(context.Background(), "tcp", "192.168.1.10:8080"); !errors.Is(err, errProxySSRFBlocked) {
+		t.Fatalf("PublicFeed must block RFC1918 dial, got %v", err)
+	}
+}
+
+func TestSOCKS4ValidatesTargetBeforeProxyDial(t *testing.T) {
+	var accepted atomic.Int32
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			accepted.Add(1)
+			_ = c.Close()
+		}
+	}()
+
+	ks := newKillSwitchDialerWithPolicy(ln.Addr().String(), time.Second, false, true)
+	d := newSOCKS4Dialer(ln.Addr().String(), "", ks, time.Second)
+
+	if _, err := d.DialContext(context.Background(), "tcp", "[2001:db8::1]:443"); err == nil {
+		t.Fatal("expected error for literal IPv6 target")
+	}
+	if _, err := d.DialContext(context.Background(), "tcp", strings.Repeat("a", 256)+":443"); err == nil {
+		t.Fatal("expected error for >255 domain target")
+	}
+	time.Sleep(30 * time.Millisecond)
+	if n := accepted.Load(); n != 0 {
+		t.Fatalf("expected 0 proxy TCP dials on invalid SOCKS4 targets, got %d", n)
 	}
 }
