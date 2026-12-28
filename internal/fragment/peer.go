@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/k3bit/tg-username-checker/internal/netguard"
 )
 
 const (
@@ -163,11 +165,11 @@ type fragmentAPIParser func(httpStatus int, body string, username string) (stage
 // unauthenticated searchStarsRecipient JSON endpoint into "TAKEN", "EMPTY",
 // "SESSION_EXPIRED", "RATE_LIMITED", "BLOCKED", "ERROR", or "UNKNOWN".
 func ParseFragmentPeerResponse(httpStatus int, body string, username string) (stageStatus, summary string) {
-	if st, sum, done := classifyFragmentAPIHTTP(httpStatus, body); done {
+	if st, sum, done := classifyHTTPStatus(httpStatus, body); done {
 		return st, sum
 	}
 
-	normalizedUser := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(username), "@"))
+	normalizedUser := normalizeUsername(username)
 
 	var parsed fragmentPeerResponse
 	if err := json.Unmarshal([]byte(body), &parsed); err != nil {
@@ -221,34 +223,12 @@ func CheckFragmentPeer(
 	peerBaseURL string,
 	username string,
 ) (stageStatus, summary string, httpStatus int, err error) {
-	normalizedUser := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(username), "@"))
+	normalizedUser := normalizeUsername(username)
 	form := url.Values{}
 	form.Set("method", "searchStarsRecipient")
 	form.Set("query", normalizedUser)
 	form.Set("quantity", "50")
 	return doFragmentAPI(ctx, client, sess, peerBaseURL, normalizedUser, form, ParseFragmentPeerResponse)
-}
-
-func classifyFragmentAPIHTTP(httpStatus int, body string) (stageStatus, summary string, done bool) {
-	lowerBody := strings.ToLower(body)
-	hasCF := containsCloudflareMarker(lowerBody)
-
-	switch httpStatus {
-	case 429:
-		return "RATE_LIMITED", "HTTP 429 Too Many Requests", true
-	case 403, 503:
-		if hasCF {
-			return "BLOCKED", fmt.Sprintf("HTTP %d (Cloudflare challenge)", httpStatus), true
-		}
-		return "BLOCKED", fmt.Sprintf("HTTP %d", httpStatus), true
-	case 200:
-		if hasCF {
-			return "BLOCKED", "Cloudflare challenge", true
-		}
-		return "", "", false
-	default:
-		return "ERROR", fmt.Sprintf("HTTP %d", httpStatus), true
-	}
 }
 
 // doFragmentAPI executes an unauthenticated Fragment JSON RPC (Stages 5, 6, 7)
@@ -337,17 +317,14 @@ func bootstrapPeerSession(
 ) (hash, ssid, failStage, failSummary string, httpStatus int, err error) {
 	// Shallow copy with ErrUseLastResponse guarantees /stars/buy cannot follow
 	// off-origin redirects (captive portal / MITM poisoning).
-	noRedir := *client
-	noRedir.CheckRedirect = func(*http.Request, []*http.Request) error {
-		return http.ErrUseLastResponse
-	}
+	noRedir := netguard.NoRedirectClient(client)
 
 	targetURL := peerBaseURL + "/stars/buy"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
 		return "", "", "", "", 0, errors.New(sanitizeError(err))
 	}
-	setBrowserHeaders(req)
+	netguard.SetBrowserHeaders(req)
 
 	resp, err := noRedir.Do(req)
 	if err != nil {
@@ -362,7 +339,7 @@ func bootstrapPeerSession(
 	}
 
 	body := string(bodyBytes)
-	if st, sum, done := classifyFragmentAPIHTTP(httpStatus, body); done {
+	if st, sum, done := classifyHTTPStatus(httpStatus, body); done {
 		return "", "", st, sum, httpStatus, nil
 	}
 
@@ -386,17 +363,14 @@ func postFragmentAPIForm(
 	// Shallow copy with ErrUseLastResponse guarantees Cookie: stel_ssid is
 	// never replayed across any HTTP redirect while sharing the exact Transport
 	// and killSwitchDialer.
-	noRedir := *client
-	noRedir.CheckRedirect = func(*http.Request, []*http.Request) error {
-		return http.ErrUseLastResponse
-	}
+	noRedir := netguard.NoRedirectClient(client)
 
 	targetURL := peerBaseURL + "/api?hash=" + url.QueryEscape(hash)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, strings.NewReader(form.Encode()))
 	if err != nil {
 		return "", "", 0, errors.New(sanitizeError(err))
 	}
-	setBrowserHeaders(req)
+	netguard.SetBrowserHeaders(req)
 	req.Header.Set("Accept", "application/json, text/javascript, */*; q=0.01")
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
 	req.Header.Set("X-Requested-With", "XMLHttpRequest")

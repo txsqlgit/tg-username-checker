@@ -26,7 +26,7 @@ import (
 var embeddedIndexHTML []byte
 
 const (
-	appVersion          = "1.6.0"
+	appVersion          = "1.6.1"
 	maxRequestBodyBytes = 10 << 20 // 10 MiB
 	maxMultipartMemory  = 4 << 20  // 4 MiB
 	defaultResultsLimit = 500
@@ -42,7 +42,6 @@ var errUnsupportedMediaType = errors.New("Content-Type must be application/json"
 // Options configures the HTTP server.
 type Options struct {
 	Store          *storage.Store
-	Exporter       *storage.Exporter
 	ProxyMgr       *proxies.Manager
 	Engine         *scanner.Engine
 	Hub            *SSEHub
@@ -56,7 +55,6 @@ type Options struct {
 // Server exposes the embedded SPA, REST API, and SSE event stream.
 type Server struct {
 	store          *storage.Store
-	exporter       *storage.Exporter
 	proxyMgr       *proxies.Manager
 	engine         *scanner.Engine
 	hub            *SSEHub
@@ -87,7 +85,7 @@ func New(opts Options) *Server {
 			checkURLs = append([]string(nil), proxies.DefaultHealthCheckURLs...)
 		}
 	}
-	cs := detectCodespaces()
+	cs := DetectCodespaces()
 	if opts.Codespaces != nil {
 		cs = *opts.Codespaces
 	}
@@ -105,7 +103,6 @@ func New(opts Options) *Server {
 
 	s := &Server{
 		store:          opts.Store,
-		exporter:       opts.Exporter,
 		proxyMgr:       opts.ProxyMgr,
 		engine:         opts.Engine,
 		hub:            hub,
@@ -178,39 +175,31 @@ func normalizeHostHeader(raw string) string {
 }
 
 func (s *Server) registerRoutes() {
-	s.mux.HandleFunc("/", s.handleIndex)
-	s.mux.HandleFunc("/api/health", s.handleHealth)
-	s.mux.HandleFunc("/api/events", s.handleEvents)
-	s.mux.HandleFunc("/api/generate", s.handleGenerate)
-	s.mux.HandleFunc("/api/scan/start", s.handleScanStart)
-	s.mux.HandleFunc("/api/scan/retry-failed", s.handleScanRetryFailed)
-	s.mux.HandleFunc("/api/scan/pause", s.handleScanPause)
-	s.mux.HandleFunc("/api/scan/resume", s.handleScanResume)
-	s.mux.HandleFunc("/api/scan/stop", s.handleScanStop)
-	s.mux.HandleFunc("/api/scan/status", s.handleScanStatus)
-	s.mux.HandleFunc("/api/rescan", s.handleRescan)
-	s.mux.HandleFunc("/api/results", s.handleResults)
-	s.mux.HandleFunc("/api/results/clear", s.handleResultsClear)
-	s.mux.HandleFunc("/api/proxies/load", s.handleProxiesLoad)
-	s.mux.HandleFunc("/api/proxies/fetch", s.handleProxiesFetch)
-	s.mux.HandleFunc("/api/proxies/check", s.handleProxiesCheck)
-	s.mux.HandleFunc("/api/proxies/mode", s.handleProxiesMode)
-	s.mux.HandleFunc("/api/proxies/status", s.handleProxiesStatus)
-	s.mux.HandleFunc("/api/export/available.txt", s.handleExportTXT)
-	s.mux.HandleFunc("/api/export/results.csv", s.handleExportCSV)
-	s.mux.HandleFunc("/api/export/results.json", s.handleExportJSON)
-	s.mux.HandleFunc("/api/export/proxies.txt", s.handleExportProxiesTXT)
+	s.mux.HandleFunc("GET /{$}", s.handleIndex)
+	s.mux.HandleFunc("GET /api/health", s.handleHealth)
+	s.mux.HandleFunc("GET /api/events", s.handleEvents)
+	s.mux.HandleFunc("POST /api/generate", s.handleGenerate)
+	s.mux.HandleFunc("POST /api/scan/start", s.handleScanStart)
+	s.mux.HandleFunc("POST /api/scan/retry-failed", s.handleScanRetryFailed)
+	s.mux.HandleFunc("POST /api/scan/pause", s.handleScanPause)
+	s.mux.HandleFunc("POST /api/scan/resume", s.handleScanResume)
+	s.mux.HandleFunc("POST /api/scan/stop", s.handleScanStop)
+	s.mux.HandleFunc("GET /api/scan/status", s.handleScanStatus)
+	s.mux.HandleFunc("POST /api/rescan", s.handleRescan)
+	s.mux.HandleFunc("GET /api/results", s.handleResults)
+	s.mux.HandleFunc("POST /api/results/clear", s.handleResultsClear)
+	s.mux.HandleFunc("POST /api/proxies/load", s.handleProxiesLoad)
+	s.mux.HandleFunc("POST /api/proxies/fetch", s.handleProxiesFetch)
+	s.mux.HandleFunc("POST /api/proxies/check", s.handleProxiesCheck)
+	s.mux.HandleFunc("POST /api/proxies/mode", s.handleProxiesMode)
+	s.mux.HandleFunc("GET /api/proxies/status", s.handleProxiesStatus)
+	s.mux.HandleFunc("GET /api/export/available.txt", s.handleExportTXT)
+	s.mux.HandleFunc("GET /api/export/results.csv", s.handleExportCSV)
+	s.mux.HandleFunc("GET /api/export/results.json", s.handleExportJSON)
+	s.mux.HandleFunc("GET /api/export/proxies.txt", s.handleExportProxiesTXT)
 }
 
 func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path != "/" {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
-		return
-	}
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		methodNotAllowed(w, "GET, HEAD")
-		return
-	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
@@ -220,10 +209,6 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		methodNotAllowed(w, "GET")
-		return
-	}
 	state := s.engineState()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":     "ok",
@@ -235,10 +220,6 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		methodNotAllowed(w, "GET")
-		return
-	}
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "streaming unsupported"})
@@ -270,7 +251,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	stats := s.engineStatsWithDB(r.Context())
+	stats := s.engineStats(r.Context())
 	snapshot := map[string]any{
 		"state":       s.engineState(),
 		"stats":       stats,
@@ -309,10 +290,6 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGenerate(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		methodNotAllowed(w, "POST")
-		return
-	}
 	var cfg model.GeneratorConfig
 	if err := decodeJSON(w, r, &cfg, false); err != nil {
 		writeDecodeError(w, err)
@@ -389,10 +366,6 @@ func (req scanStartRequest) toScanConfig() model.ScanConfig {
 }
 
 func (s *Server) handleScanStart(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		methodNotAllowed(w, "POST")
-		return
-	}
 	if s.engine == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "scanner unavailable"})
 		return
@@ -404,15 +377,10 @@ func (s *Server) handleScanStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if req.ProxyMode != "" && s.proxyMgr != nil && s.proxyMgr.IsChecking() {
-		writeJSON(w, http.StatusConflict, map[string]string{"error": proxies.ErrHealthCheckInProgress.Error()})
-		return
-	}
-
 	queued, skipped, invalidCount, err := s.engine.Start(req.toScanConfig())
 	if err != nil {
 		status := http.StatusInternalServerError
-		if errors.Is(err, scanner.ErrScanInProgress) {
+		if errors.Is(err, scanner.ErrScanInProgress) || errors.Is(err, proxies.ErrHealthCheckInProgress) {
 			status = http.StatusConflict
 		}
 		writeJSON(w, status, map[string]string{"error": err.Error()})
@@ -428,10 +396,6 @@ func (s *Server) handleScanStart(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleScanRetryFailed(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		methodNotAllowed(w, "POST")
-		return
-	}
 	if s.engine == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "scanner unavailable"})
 		return
@@ -446,7 +410,7 @@ func (s *Server) handleScanRetryFailed(w http.ResponseWriter, r *http.Request) {
 	queued, err := s.engine.RetryFailed(r.Context(), req.toScanConfig())
 	if err != nil {
 		status := http.StatusInternalServerError
-		if errors.Is(err, scanner.ErrScanInProgress) {
+		if errors.Is(err, scanner.ErrScanInProgress) || errors.Is(err, proxies.ErrHealthCheckInProgress) {
 			status = http.StatusConflict
 		}
 		writeJSON(w, status, map[string]string{"error": err.Error()})
@@ -460,10 +424,6 @@ func (s *Server) handleScanRetryFailed(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleScanPause(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		methodNotAllowed(w, "POST")
-		return
-	}
 	if s.engine == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "scanner unavailable"})
 		return
@@ -473,10 +433,6 @@ func (s *Server) handleScanPause(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleScanResume(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		methodNotAllowed(w, "POST")
-		return
-	}
 	if s.engine == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "scanner unavailable"})
 		return
@@ -486,10 +442,6 @@ func (s *Server) handleScanResume(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleScanStop(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		methodNotAllowed(w, "POST")
-		return
-	}
 	if s.engine == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "scanner unavailable"})
 		return
@@ -502,11 +454,7 @@ func (s *Server) handleScanStop(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleScanStatus(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		methodNotAllowed(w, "GET")
-		return
-	}
-	stats := s.engineStatsWithDB(r.Context())
+	stats := s.engineStats(r.Context())
 	writeJSON(w, http.StatusOK, map[string]any{
 		"state":       s.engineState(),
 		"stats":       stats,
@@ -518,10 +466,6 @@ func (s *Server) handleScanStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRescan(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		methodNotAllowed(w, "POST")
-		return
-	}
 	if s.engine == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "scanner unavailable"})
 		return
@@ -547,10 +491,6 @@ func (s *Server) handleRescan(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleResults(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		methodNotAllowed(w, "GET")
-		return
-	}
 	q := r.URL.Query()
 	statusFilter := q.Get("status")
 	searchQuery := q.Get("q")
@@ -585,7 +525,7 @@ func (s *Server) handleResults(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	stats := s.engineStatsWithDB(r.Context())
+	stats := s.engineStats(r.Context())
 	writeJSON(w, http.StatusOK, map[string]any{
 		"items":     items,
 		"total":     total,
@@ -596,10 +536,6 @@ func (s *Server) handleResults(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleResultsClear(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		methodNotAllowed(w, "POST")
-		return
-	}
 	if s.engine == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "scanner unavailable"})
 		return
@@ -615,7 +551,7 @@ func (s *Server) handleResultsClear(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	stats := s.engineStatsWithDB(r.Context())
+	stats := s.engineStats(r.Context())
 	writeJSON(w, http.StatusOK, map[string]any{
 		"cleared":   true,
 		"deleted":   deleted,
@@ -626,20 +562,12 @@ func (s *Server) handleResultsClear(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleProxiesLoad(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		methodNotAllowed(w, "POST")
-		return
-	}
 	if s.proxyMgr == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "proxy manager unavailable"})
 		return
 	}
 	if s.isScanActive() {
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "cannot modify proxies while scan is active"})
-		return
-	}
-	if s.proxyMgr.IsChecking() {
-		writeJSON(w, http.StatusConflict, map[string]string{"error": proxies.ErrHealthCheckInProgress.Error()})
 		return
 	}
 
@@ -692,28 +620,25 @@ func (s *Server) handleProxiesLoad(w http.ResponseWriter, r *http.Request) {
 		defaultScheme = req.DefaultScheme
 	}
 
-	// Guard against accidentally wiping an existing working custom pool when
-	// non-empty input parses to zero valid proxies.
-	var parsed, rejected, duplicates int
-	if strings.TrimSpace(text) != "" {
-		entries, rej, dup := proxies.ParseList(text, defaultScheme)
-		if len(entries) == 0 {
-			stats := s.proxyMgr.Stats()
-			writeJSON(w, http.StatusOK, map[string]any{
-				"parsed":      0,
-				"rejected":    rej,
-				"duplicates":  dup,
-				"proxy_stats": stats,
-			})
-			return
+	parsed, rejected, duplicates, err := s.proxyMgr.LoadCustomAndActivate(text, defaultScheme)
+	if err != nil {
+		status := http.StatusInternalServerError
+		if errors.Is(err, proxies.ErrHealthCheckInProgress) {
+			status = http.StatusConflict
 		}
-	}
-
-	parsed, rejected, duplicates = s.proxyMgr.LoadCustom(text, defaultScheme)
-	if parsed > 0 {
-		s.proxyMgr.SetMode(model.ProxyModeCustom)
+		writeJSON(w, status, map[string]string{"error": err.Error()})
+		return
 	}
 	stats := s.proxyMgr.Stats()
+	if parsed == 0 && strings.TrimSpace(text) != "" {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"parsed":      0,
+			"rejected":    rejected,
+			"duplicates":  duplicates,
+			"proxy_stats": stats,
+		})
+		return
+	}
 	s.hub.Broadcast("proxy_stats", stats)
 	s.hub.Broadcast("log", model.LogEntry{
 		TS:    time.Now().UTC().Format(time.RFC3339),
@@ -730,20 +655,12 @@ func (s *Server) handleProxiesLoad(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleProxiesFetch(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		methodNotAllowed(w, "POST")
-		return
-	}
 	if s.proxyMgr == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "proxy manager unavailable"})
 		return
 	}
 	if s.isScanActive() {
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "cannot fetch proxies while scan is active"})
-		return
-	}
-	if s.proxyMgr.IsChecking() {
-		writeJSON(w, http.StatusConflict, map[string]string{"error": proxies.ErrHealthCheckInProgress.Error()})
 		return
 	}
 
@@ -764,7 +681,15 @@ func (s *Server) handleProxiesFetch(w http.ResponseWriter, r *http.Request) {
 	}
 	timeout := clampHealthCheckTimeout(req.TimeoutMS)
 
-	fetched, rejected, duplicates, err := s.proxyMgr.FetchGitHub(r.Context(), s.githubURLs)
+	fetched, rejected, duplicates, stats, err := s.proxyMgr.FetchAndCheck(r.Context(), s.githubURLs, healthCheck, proxies.HealthCheckOptions{
+		TargetURLs:  s.proxyCheckURLs,
+		Limit:       req.Limit,
+		TargetAlive: req.TargetAlive,
+		Timeout:     timeout,
+		OnProgress: func(ps model.ProxyStats) {
+			s.hub.Broadcast("proxy_stats", ps)
+		},
+	})
 	if err != nil {
 		status := http.StatusBadGateway
 		if errors.Is(err, proxies.ErrHealthCheckInProgress) {
@@ -774,27 +699,11 @@ func (s *Server) handleProxiesFetch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Switch to github mode so subsequent health check and rotation use the fetched pool.
-	s.proxyMgr.SetMode(model.ProxyModeGitHub)
 	s.hub.Broadcast("log", model.LogEntry{
 		TS:    time.Now().UTC().Format(time.RFC3339),
 		Level: "INFO",
 		Msg:   fmt.Sprintf("Fetched GitHub proxies: fetched=%d, rejected=%d, duplicates=%d", fetched, rejected, duplicates),
 	})
-
-	var stats model.ProxyStats
-	if healthCheck {
-		targetAlive := req.TargetAlive
-		if targetAlive <= 0 {
-			targetAlive = proxies.DefaultTargetAlive
-		}
-		stats = s.proxyMgr.HealthCheckWithTarget(r.Context(), s.proxyCheckURLs, req.Limit, targetAlive, timeout, func(ps model.ProxyStats) {
-			s.hub.Broadcast("proxy_stats", ps)
-		})
-	} else {
-		stats = s.proxyMgr.Stats()
-		s.hub.Broadcast("proxy_stats", stats)
-	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"fetched":     fetched,
@@ -803,10 +712,6 @@ func (s *Server) handleProxiesFetch(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleProxiesCheck(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		methodNotAllowed(w, "POST")
-		return
-	}
 	if s.proxyMgr == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "proxy manager unavailable"})
 		return
@@ -822,10 +727,14 @@ func (s *Server) handleProxiesCheck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	timeout := clampHealthCheckTimeout(req.TimeoutMS)
-
-	stats := s.proxyMgr.HealthCheckWithTarget(r.Context(), s.proxyCheckURLs, req.Limit, req.TargetAlive, timeout, func(ps model.ProxyStats) {
-		s.hub.Broadcast("proxy_stats", ps)
+	stats := s.proxyMgr.Check(r.Context(), proxies.HealthCheckOptions{
+		TargetURLs:  s.proxyCheckURLs,
+		Limit:       req.Limit,
+		TargetAlive: req.TargetAlive,
+		Timeout:     clampHealthCheckTimeout(req.TimeoutMS),
+		OnProgress: func(ps model.ProxyStats) {
+			s.hub.Broadcast("proxy_stats", ps)
+		},
 	})
 	writeJSON(w, http.StatusOK, map[string]any{
 		"proxy_stats": stats,
@@ -833,20 +742,12 @@ func (s *Server) handleProxiesCheck(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleProxiesMode(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		methodNotAllowed(w, "POST")
-		return
-	}
 	if s.proxyMgr == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "proxy manager unavailable"})
 		return
 	}
 	if s.isScanActive() {
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "cannot change proxy mode while scan is active"})
-		return
-	}
-	if s.proxyMgr.IsChecking() {
-		writeJSON(w, http.StatusConflict, map[string]string{"error": proxies.ErrHealthCheckInProgress.Error()})
 		return
 	}
 
@@ -858,7 +759,14 @@ func (s *Server) handleProxiesMode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.proxyMgr.SetMode(req.Mode)
+	if err := s.proxyMgr.SetMode(req.Mode); err != nil {
+		status := http.StatusInternalServerError
+		if errors.Is(err, proxies.ErrHealthCheckInProgress) {
+			status = http.StatusConflict
+		}
+		writeJSON(w, status, map[string]string{"error": err.Error()})
+		return
+	}
 	stats := s.proxyMgr.Stats()
 	s.hub.Broadcast("proxy_stats", stats)
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -867,80 +775,48 @@ func (s *Server) handleProxiesMode(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleProxiesStatus(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		methodNotAllowed(w, "GET")
-		return
-	}
 	writeJSON(w, http.StatusOK, s.proxyStats())
 }
 
-func (s *Server) handleExportTXT(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		methodNotAllowed(w, "GET")
-		return
-	}
+func (s *Server) writeExportDownload(
+	w http.ResponseWriter,
+	r *http.Request,
+	contentType string,
+	filename string,
+	format func([]model.CheckResult) ([]byte, error),
+) {
 	results, err := s.allResults(r.Context())
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	data := storage.FormatAvailableTXT(results)
-	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	data, err := format(results)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Content-Disposition", `attachment; filename="available.txt"`)
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(data)
+}
+
+func (s *Server) handleExportTXT(w http.ResponseWriter, r *http.Request) {
+	s.writeExportDownload(w, r, "text/plain; charset=utf-8", "available.txt", func(res []model.CheckResult) ([]byte, error) {
+		return storage.FormatAvailableTXT(res), nil
+	})
 }
 
 func (s *Server) handleExportCSV(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		methodNotAllowed(w, "GET")
-		return
-	}
-	results, err := s.allResults(r.Context())
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-		return
-	}
-	data, err := storage.FormatCSV(results)
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-		return
-	}
-	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Content-Disposition", `attachment; filename="results.csv"`)
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(data)
+	s.writeExportDownload(w, r, "text/csv; charset=utf-8", "results.csv", storage.FormatCSV)
 }
 
 func (s *Server) handleExportJSON(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		methodNotAllowed(w, "GET")
-		return
-	}
-	results, err := s.allResults(r.Context())
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-		return
-	}
-	data, err := storage.FormatJSON(results)
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-		return
-	}
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Content-Disposition", `attachment; filename="results.json"`)
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(data)
+	s.writeExportDownload(w, r, "application/json; charset=utf-8", "results.json", storage.FormatJSON)
 }
 
 func (s *Server) handleExportProxiesTXT(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		methodNotAllowed(w, "GET")
-		return
-	}
 	var lines []string
 	var omittedAuth int
 	if s.proxyMgr != nil {
@@ -980,23 +856,21 @@ func (s *Server) engineState() model.ScanState {
 	return s.engine.State()
 }
 
-func (s *Server) engineStats() model.ScanStats {
-	if s.engine == nil {
-		return model.ScanStats{State: model.ScanStateIdle}
-	}
-	return s.engine.Stats()
-}
-
-func (s *Server) engineStatsWithDB(ctx context.Context) model.ScanStats {
-	st := s.engineStats()
-	if s.store != nil {
-		if counts, err := s.store.CountByStatus(ctx, ""); err == nil {
-			total := 0
-			for _, n := range counts {
-				total += n
+func (s *Server) engineStats(ctx context.Context) model.ScanStats {
+	var st model.ScanStats
+	if s.engine != nil {
+		st = s.engine.Stats()
+	} else {
+		st = model.ScanStats{State: model.ScanStateIdle}
+		if s.store != nil {
+			if counts, err := s.store.CountByStatus(ctx, ""); err == nil {
+				total := 0
+				for _, n := range counts {
+					total += n
+				}
+				st.DBCounts = counts
+				st.DBTotal = total
 			}
-			st.DBCounts = counts
-			st.DBTotal = total
 		}
 	}
 	if st.DBCounts == nil {
@@ -1049,11 +923,6 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 	_ = json.NewEncoder(w).Encode(payload)
 }
 
-func methodNotAllowed(w http.ResponseWriter, allow string) {
-	w.Header().Set("Allow", allow)
-	writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
-}
-
 func clampHealthCheckTimeout(timeoutMS int) time.Duration {
 	if timeoutMS <= 0 {
 		return 0 // defer to proxies package default
@@ -1068,7 +937,8 @@ func clampHealthCheckTimeout(timeoutMS int) time.Duration {
 	return d
 }
 
-func detectCodespaces() bool {
+// DetectCodespaces reports whether the process is running inside GitHub Codespaces.
+func DetectCodespaces() bool {
 	return strings.EqualFold(os.Getenv("CODESPACES"), "true") ||
 		strings.TrimSpace(os.Getenv("CODESPACE_NAME")) != ""
 }

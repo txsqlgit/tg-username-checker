@@ -23,8 +23,7 @@ import (
 )
 
 func main() {
-	isCodespaces := strings.EqualFold(os.Getenv("CODESPACES"), "true") ||
-		strings.TrimSpace(os.Getenv("CODESPACE_NAME")) != ""
+	isCodespaces := server.DetectCodespaces()
 	defaultHost := "127.0.0.1"
 	if isCodespaces {
 		defaultHost = "0.0.0.0"
@@ -62,10 +61,7 @@ func main() {
 		Store:         store,
 		Exporter:      exporter,
 		ProxyMgr:      proxyMgr,
-		BaseURL:       fragment.DefaultBaseURL,
-		TmeBaseURL:    fragment.DefaultTmeBaseURL,
-		NFTBaseURL:    fragment.DefaultNFTBaseURL,
-		PeerBaseURL:   fragment.DefaultBaseURL,
+		Verifier:      fragment.NewDefaultVerifier(),
 		ClientFactory: fragment.NewHTTPClient,
 		Callbacks: scanner.Callbacks{
 			OnResult: func(res model.CheckResult) {
@@ -93,7 +89,6 @@ func main() {
 
 	srv := server.New(server.Options{
 		Store:        store,
-		Exporter:     exporter,
 		ProxyMgr:     proxyMgr,
 		Engine:       engine,
 		Hub:          hub,

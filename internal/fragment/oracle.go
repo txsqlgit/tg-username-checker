@@ -29,7 +29,7 @@ type fragmentOfferResponse struct {
 // read-only getOwnersHistory(type=1) RPC into "SOLD", "ORACLE_BLOCKED",
 // "EMPTY", "SESSION_EXPIRED", "RATE_LIMITED", "BLOCKED", "ERROR", or "UNKNOWN".
 func ParseFragmentOwnersResponse(httpStatus int, body string, username string) (stageStatus, summary string) {
-	if st, sum, done := classifyFragmentAPIHTTP(httpStatus, body); done {
+	if st, sum, done := classifyHTTPStatus(httpStatus, body); done {
 		return st, sum
 	}
 	_ = username
@@ -72,7 +72,7 @@ func CheckFragmentOwnersHistory(
 	peerBaseURL string,
 	username string,
 ) (stageStatus, summary string, httpStatus int, err error) {
-	normalizedUser := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(username), "@"))
+	normalizedUser := normalizeUsername(username)
 	form := url.Values{}
 	form.Set("method", "getOwnersHistory")
 	form.Set("type", "1")
@@ -85,7 +85,7 @@ func CheckFragmentOwnersHistory(
 // initOfferRequest(type=1) RPC into "TAKEN", "ORACLE_BLOCKED", "EMPTY",
 // "SESSION_EXPIRED", "RATE_LIMITED", "BLOCKED", "ERROR", or "UNKNOWN".
 func ParseFragmentOfferOracleResponse(httpStatus int, body string, username string) (stageStatus, summary string) {
-	if st, sum, done := classifyFragmentAPIHTTP(httpStatus, body); done {
+	if st, sum, done := classifyHTTPStatus(httpStatus, body); done {
 		return st, sum
 	}
 	_ = username
@@ -128,7 +128,7 @@ func CheckFragmentOfferOracle(
 	peerBaseURL string,
 	username string,
 ) (stageStatus, summary string, httpStatus int, err error) {
-	normalizedUser := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(username), "@"))
+	normalizedUser := normalizeUsername(username)
 	form := url.Values{}
 	form.Set("method", "initOfferRequest")
 	form.Set("type", "1")

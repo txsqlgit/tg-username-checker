@@ -449,9 +449,9 @@ func TestEngineInvalidAndSkipChecked(t *testing.T) {
 func TestEngineProxyMaskingAndQuarantine(t *testing.T) {
 	store, exporter, mgr := newTestEnv(t)
 
-	parsed, rejected, dups := mgr.LoadCustom("http://alice:supersecret@203.0.113.10:8080\nhttp://bob:otherpass@203.0.113.11:8080", "http")
-	if parsed != 2 || rejected != 0 || dups != 0 {
-		t.Fatalf("load custom: parsed=%d rejected=%d dups=%d", parsed, rejected, dups)
+	parsed, rejected, dups, err := mgr.LoadCustom("http://alice:supersecret@203.0.113.10:8080\nhttp://bob:otherpass@203.0.113.11:8080", "http")
+	if err != nil || parsed != 2 || rejected != 0 || dups != 0 {
+		t.Fatalf("load custom: parsed=%d rejected=%d dups=%d err=%v", parsed, rejected, dups, err)
 	}
 	mgr.SetMode(model.ProxyModeCustom)
 
@@ -575,7 +575,7 @@ func TestEngineNoDirectFallbackWhenProxyPoolExhausted(t *testing.T) {
 	}
 
 	// Case 2: 1 proxy gets quarantined after 2x 429; subsequent request hits server 0 more times.
-	parsed, _, _ := mgr.LoadCustom("http://203.0.113.99:8080", "http")
+	parsed, _, _, _ := mgr.LoadCustom("http://203.0.113.99:8080", "http")
 	if parsed != 1 {
 		t.Fatalf("expected 1 loaded proxy, got %d", parsed)
 	}
@@ -668,7 +668,7 @@ func TestEngineKillSwitchWithRealHTTPProxy(t *testing.T) {
 
 	// Keep SSRF rules untouched in proxies.Manager by loading a public placeholder IP,
 	// while routing the test client exclusively through the local mock proxy.
-	parsed, _, _ := mgr.LoadCustom("http://203.0.113.55:8080", "http")
+	parsed, _, _, _ := mgr.LoadCustom("http://203.0.113.55:8080", "http")
 	if parsed != 1 {
 		t.Fatalf("expected 1 loaded proxy, got %d", parsed)
 	}
@@ -792,7 +792,7 @@ func TestEngineSoftBlockRetryAndTmeCrossVerification(t *testing.T) {
 	store, exporter, mgr := newTestEnv(t)
 
 	// Load 2 proxies: proxy1 always returns Fragment empty-shell soft-block, proxy2 is healthy.
-	parsed, _, _ := mgr.LoadCustom("http://203.0.113.10:8080\nhttp://203.0.113.11:8080", "http")
+	parsed, _, _, _ := mgr.LoadCustom("http://203.0.113.10:8080\nhttp://203.0.113.11:8080", "http")
 	if parsed != 2 {
 		t.Fatalf("expected 2 proxies, got %d", parsed)
 	}
@@ -828,13 +828,16 @@ func TestEngineSoftBlockRetryAndTmeCrossVerification(t *testing.T) {
 	nftSrv := newMockNFTServer(t, nil)
 
 	var proxy1Calls atomic.Int32
+	verifier := fragment.NewVerifier(fragment.VerifierConfig{
+		FragmentBaseURL: fragSrv.URL,
+		TmeBaseURL:      tmeSrv.URL,
+		NFTBaseURL:      nftSrv.URL,
+	})
 	eng := NewEngine(Options{
 		Store:          store,
 		Exporter:       exporter,
 		ProxyMgr:       mgr,
-		BaseURL:        fragSrv.URL,
-		TmeBaseURL:     tmeSrv.URL,
-		NFTBaseURL:     nftSrv.URL,
+		Verifier:       verifier,
 		RetryBaseDelay: 5 * time.Millisecond,
 		ClientFactory: func(p *model.ProxyEntry, timeout time.Duration) (*http.Client, error) {
 			tag := "proxy2"
@@ -899,7 +902,7 @@ func TestEngineSoftBlockRetryAndTmeCrossVerification(t *testing.T) {
 func TestEngineStage2FailClosedRetryAndQuarantine(t *testing.T) {
 	store, exporter, mgr := newTestEnv(t)
 
-	parsed, _, _ := mgr.LoadCustom("http://203.0.113.20:8080\nhttp://203.0.113.21:8080", "http")
+	parsed, _, _, _ := mgr.LoadCustom("http://203.0.113.20:8080\nhttp://203.0.113.21:8080", "http")
 	if parsed != 2 {
 		t.Fatalf("expected 2 proxies, got %d", parsed)
 	}
@@ -929,13 +932,16 @@ func TestEngineStage2FailClosedRetryAndQuarantine(t *testing.T) {
 	})
 	nftSrv := newMockNFTServer(t, nil)
 
+	verifier := fragment.NewVerifier(fragment.VerifierConfig{
+		FragmentBaseURL: fragSrv.URL,
+		TmeBaseURL:      tmeSrv.URL,
+		NFTBaseURL:      nftSrv.URL,
+	})
 	eng := NewEngine(Options{
 		Store:          store,
 		Exporter:       exporter,
 		ProxyMgr:       mgr,
-		BaseURL:        fragSrv.URL,
-		TmeBaseURL:     tmeSrv.URL,
-		NFTBaseURL:     nftSrv.URL,
+		Verifier:       verifier,
 		RetryBaseDelay: 5 * time.Millisecond,
 		ClientFactory: func(p *model.ProxyEntry, timeout time.Duration) (*http.Client, error) {
 			tag := "proxy2"
@@ -974,7 +980,7 @@ func TestEngineStage2FailClosedRetryAndQuarantine(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("<html><body>WiFi Login</body></html>"))
 	})
-	eng.SetTmeBaseURL(tmeCaptive.URL)
+	verifier.SetTmeBaseURL(tmeCaptive.URL)
 	capRes, err := eng.Rescan(context.Background(), "captive1", false)
 	if err != nil {
 		t.Fatalf("rescan captive1: %v", err)
@@ -1030,13 +1036,16 @@ func TestEngineStage3ChannelPreviewAndStage4NFT(t *testing.T) {
 		}
 	})
 
+	verifier := fragment.NewVerifier(fragment.VerifierConfig{
+		FragmentBaseURL: fragSrv.URL,
+		TmeBaseURL:      tmeSrv.URL,
+		NFTBaseURL:      nftSrv.URL,
+	})
 	eng := NewEngine(Options{
 		Store:          store,
 		Exporter:       exporter,
 		ProxyMgr:       mgr,
-		BaseURL:        fragSrv.URL,
-		TmeBaseURL:     tmeSrv.URL,
-		NFTBaseURL:     nftSrv.URL,
+		Verifier:       verifier,
 		RetryBaseDelay: 5 * time.Millisecond,
 	})
 
@@ -1078,7 +1087,7 @@ func TestEngineStage3ChannelPreviewAndStage4NFT(t *testing.T) {
 func TestEngineStandaloneBannedNonRetryable(t *testing.T) {
 	store, exporter, mgr := newTestEnv(t)
 
-	parsed, _, _ := mgr.LoadCustom("http://203.0.113.30:8080", "http")
+	parsed, _, _, _ := mgr.LoadCustom("http://203.0.113.30:8080", "http")
 	if parsed != 1 {
 		t.Fatalf("expected 1 proxy, got %d", parsed)
 	}
@@ -1095,13 +1104,16 @@ func TestEngineStandaloneBannedNonRetryable(t *testing.T) {
 	tmeSrv := newMockTmeServer(t, nil)
 	nftSrv := newMockNFTServer(t, nil)
 
+	verifier := fragment.NewVerifier(fragment.VerifierConfig{
+		FragmentBaseURL: fragSrv.URL,
+		TmeBaseURL:      tmeSrv.URL,
+		NFTBaseURL:      nftSrv.URL,
+	})
 	eng := NewEngine(Options{
 		Store:          store,
 		Exporter:       exporter,
 		ProxyMgr:       mgr,
-		BaseURL:        fragSrv.URL,
-		TmeBaseURL:     tmeSrv.URL,
-		NFTBaseURL:     nftSrv.URL,
+		Verifier:       verifier,
 		RetryBaseDelay: 5 * time.Millisecond,
 		ClientFactory: func(p *model.ProxyEntry, timeout time.Duration) (*http.Client, error) {
 			return &http.Client{Timeout: timeout}, nil
@@ -1187,13 +1199,16 @@ func TestEngineReservedHandleNoRetryNoQuarantine(t *testing.T) {
 	tmeSrv := newMockTmeServer(t, nil)
 	nftSrv := newMockNFTServer(t, nil)
 
+	verifier := fragment.NewVerifier(fragment.VerifierConfig{
+		FragmentBaseURL: fragSrv.URL,
+		TmeBaseURL:      tmeSrv.URL,
+		NFTBaseURL:      nftSrv.URL,
+	})
 	eng := NewEngine(Options{
 		Store:          store,
 		Exporter:       exporter,
 		ProxyMgr:       mgr,
-		BaseURL:        fragSrv.URL,
-		TmeBaseURL:     tmeSrv.URL,
-		NFTBaseURL:     nftSrv.URL,
+		Verifier:       verifier,
 		RetryBaseDelay: 5 * time.Millisecond,
 		ClientFactory: func(p *model.ProxyEntry, timeout time.Duration) (*http.Client, error) {
 			return &http.Client{Timeout: timeout}, nil
@@ -1411,7 +1426,7 @@ func TestEngineSnapshotProxyModeAndNextExcludingRetry(t *testing.T) {
 	}
 
 	mgr := proxies.NewManager(nil)
-	parsed, _, _ := mgr.LoadCustom("http://203.0.113.10:8080\nhttp://203.0.113.20:8080", "http")
+	parsed, _, _, _ := mgr.LoadCustom("http://203.0.113.10:8080\nhttp://203.0.113.20:8080", "http")
 	if parsed != 2 {
 		t.Fatalf("expected 2 proxies, got %d", parsed)
 	}
@@ -1449,13 +1464,16 @@ func TestEngineSnapshotProxyModeAndNextExcludingRetry(t *testing.T) {
 	tmeSrv := newMockTmeServer(t, nil)
 	nftSrv := newMockNFTServer(t, nil)
 
+	verifier := fragment.NewVerifier(fragment.VerifierConfig{
+		FragmentBaseURL: fragSrv.URL,
+		TmeBaseURL:      tmeSrv.URL,
+		NFTBaseURL:      nftSrv.URL,
+	})
 	eng := NewEngine(Options{
 		Store:          store,
 		Exporter:       exporter,
 		ProxyMgr:       mgr,
-		BaseURL:        fragSrv.URL,
-		TmeBaseURL:     tmeSrv.URL,
-		NFTBaseURL:     nftSrv.URL,
+		Verifier:       verifier,
 		RetryBaseDelay: 5 * time.Millisecond,
 		ClientFactory: func(p *model.ProxyEntry, timeout time.Duration) (*http.Client, error) {
 			tag := "direct"

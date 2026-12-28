@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 
 	_ "modernc.org/sqlite"
 
@@ -15,6 +16,21 @@ import (
 )
 
 const filterChunkSize = 500
+
+const upsertResultSQL = `
+INSERT INTO results (
+	username, status, details, http_status, proxy_used, latency_ms, is_four_char, checked_at, session_id
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(username) DO UPDATE SET
+	status = excluded.status,
+	details = excluded.details,
+	http_status = excluded.http_status,
+	proxy_used = excluded.proxy_used,
+	latency_ms = excluded.latency_ms,
+	is_four_char = excluded.is_four_char,
+	checked_at = excluded.checked_at,
+	session_id = excluded.session_id
+`
 
 const schemaSQL = `
 CREATE TABLE IF NOT EXISTS results (
@@ -36,7 +52,17 @@ CREATE INDEX IF NOT EXISTS idx_results_status_checked_at ON results(status, chec
 
 // Store persists username check results in a pure-Go SQLite database.
 type Store struct {
-	db *sql.DB
+	db      *sql.DB
+	version atomic.Uint64
+}
+
+// Version returns a monotonically increasing write-generation counter
+// incremented on every successful mutation (Upsert, UpsertWithPrev, UpsertBatch, ClearAll).
+func (s *Store) Version() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.version.Load()
 }
 
 // Open creates parent directories as needed, opens the SQLite database at dbPath,
@@ -100,6 +126,7 @@ func (s *Store) ClearAll(ctx context.Context) (int64, error) {
 	}
 	// Best-effort checkpoint so SQLite WAL shrinks after bulk deletes.
 	_, _ = s.db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE);`)
+	s.version.Add(1)
 	return affected, nil
 }
 
@@ -123,23 +150,9 @@ func (s *Store) Upsert(ctx context.Context, res model.CheckResult, sessionID str
 		isFourChar = 1
 	}
 
-	const q = `
-INSERT INTO results (
-	username, status, details, http_status, proxy_used, latency_ms, is_four_char, checked_at, session_id
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-ON CONFLICT(username) DO UPDATE SET
-	status = excluded.status,
-	details = excluded.details,
-	http_status = excluded.http_status,
-	proxy_used = excluded.proxy_used,
-	latency_ms = excluded.latency_ms,
-	is_four_char = excluded.is_four_char,
-	checked_at = excluded.checked_at,
-	session_id = excluded.session_id
-`
 	_, err := s.db.ExecContext(
 		ctx,
-		q,
+		upsertResultSQL,
 		username,
 		string(res.Status),
 		res.Details,
@@ -153,7 +166,58 @@ ON CONFLICT(username) DO UPDATE SET
 	if err != nil {
 		return fmt.Errorf("storage: upsert %q: %w", username, err)
 	}
+	s.version.Add(1)
 	return nil
+}
+
+// UpsertWithPrev atomically reads any previous status and upserts res inside a
+// single SQLite transaction, incrementing Version() on commit.
+func (s *Store) UpsertWithPrev(ctx context.Context, res model.CheckResult, sessionID string) (prevStatus model.Status, existed bool, err error) {
+	username := normalizeUsername(res.Username)
+	if username == "" {
+		return "", false, errors.New("storage: empty username")
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return "", false, fmt.Errorf("storage: upsert_with_prev begin %q: %w", username, err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var rawPrev string
+	scanErr := tx.QueryRowContext(ctx, `SELECT status FROM results WHERE username = ?`, username).Scan(&rawPrev)
+	if scanErr == nil {
+		existed = true
+		prevStatus = model.Status(rawPrev)
+	} else if !errors.Is(scanErr, sql.ErrNoRows) {
+		return "", false, fmt.Errorf("storage: upsert_with_prev select %q: %w", username, scanErr)
+	}
+
+	isFourChar := 0
+	if res.IsFourChar {
+		isFourChar = 1
+	}
+	if _, err := tx.ExecContext(
+		ctx,
+		upsertResultSQL,
+		username,
+		string(res.Status),
+		res.Details,
+		res.HTTPStatus,
+		res.ProxyUsed,
+		res.LatencyMS,
+		isFourChar,
+		res.CheckedAt,
+		sessionID,
+	); err != nil {
+		return "", false, fmt.Errorf("storage: upsert_with_prev exec %q: %w", username, err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return "", false, fmt.Errorf("storage: upsert_with_prev commit %q: %w", username, err)
+	}
+	s.version.Add(1)
+	return prevStatus, existed, nil
 }
 
 // GetByUsername returns the stored result for username, or (nil, nil) if not found.
@@ -296,21 +360,7 @@ func (s *Store) UpsertBatch(ctx context.Context, results []model.CheckResult) er
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	const q = `
-INSERT INTO results (
-	username, status, details, http_status, proxy_used, latency_ms, is_four_char, checked_at, session_id
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-ON CONFLICT(username) DO UPDATE SET
-	status = excluded.status,
-	details = excluded.details,
-	http_status = excluded.http_status,
-	proxy_used = excluded.proxy_used,
-	latency_ms = excluded.latency_ms,
-	is_four_char = excluded.is_four_char,
-	checked_at = excluded.checked_at,
-	session_id = excluded.session_id
-`
-	stmt, err := tx.PrepareContext(ctx, q)
+	stmt, err := tx.PrepareContext(ctx, upsertResultSQL)
 	if err != nil {
 		return fmt.Errorf("storage: upsert batch prepare: %w", err)
 	}
@@ -344,6 +394,7 @@ ON CONFLICT(username) DO UPDATE SET
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("storage: upsert batch commit: %w", err)
 	}
+	s.version.Add(1)
 	return nil
 }
 

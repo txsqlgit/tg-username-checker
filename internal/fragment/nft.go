@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+
+	"github.com/k3bit/tg-username-checker/internal/netguard"
 )
 
 // DefaultNFTBaseURL is the public Fragment TON NFT metadata origin.
@@ -26,29 +28,13 @@ type fragmentNFTMetadata struct {
 // https://nft.fragment.com/username/{username}.json into "MINTED", "ABSENT",
 // "RATE_LIMITED", "BLOCKED", "ERROR", or "UNKNOWN".
 func ParseFragmentNFTResponse(httpStatus int, body string, username string) (nftStatus, summary string) {
-	lowerBody := strings.ToLower(body)
-	hasCF := containsCloudflareMarker(lowerBody)
-	normalizedUser := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(username), "@"))
-
-	switch httpStatus {
-	case 429:
-		return "RATE_LIMITED", "HTTP 429 Too Many Requests"
-	case 403, 503:
-		if hasCF {
-			return "BLOCKED", fmt.Sprintf("HTTP %d (Cloudflare challenge)", httpStatus)
-		}
-		return "BLOCKED", fmt.Sprintf("HTTP %d", httpStatus)
-	case 404:
+	if httpStatus == http.StatusNotFound {
 		return "ABSENT", "не выпущен"
-	case 200:
-		// proceed below
-	default:
-		return "ERROR", fmt.Sprintf("HTTP %d", httpStatus)
 	}
-
-	if hasCF {
-		return "BLOCKED", "Cloudflare challenge"
+	if st, sum, done := classifyHTTPStatus(httpStatus, body); done {
+		return st, sum
 	}
+	normalizedUser := normalizeUsername(username)
 
 	var meta fragmentNFTMetadata
 	if err := json.Unmarshal([]byte(body), &meta); err != nil {
@@ -87,14 +73,14 @@ func CheckFragmentNFT(ctx context.Context, client *http.Client, nftBaseURL, user
 	}
 	nftBaseURL = strings.TrimRight(nftBaseURL, "/")
 
-	normalizedUser := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(username), "@"))
+	normalizedUser := normalizeUsername(username)
 	targetURL := nftBaseURL + "/username/" + url.PathEscape(normalizedUser) + ".json"
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
 		return "", "", 0, errors.New(sanitizeError(err))
 	}
-	setBrowserHeaders(req)
+	netguard.SetBrowserHeaders(req)
 	req.Header.Set("Accept", "application/json, */*;q=0.8")
 
 	resp, err := client.Do(req)

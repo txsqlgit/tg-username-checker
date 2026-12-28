@@ -29,9 +29,9 @@
 
 | Возможность | Как работает |
 | --- | --- |
-| **Скорость на Go (v1.6.0)** | Асинхронный пул горутин (`1–30`), jitter, экспоненциальный backoff, фоновая коалесцируемая запись экспортов (без O(N²) задержек), pause-учётный ETA/RPS, `PeerSession` singleflight и быстрый порядок этапов (`Stage 1 → 5+6 → параллельно t.me + NFT → 7`). |
+| **Скорость на Go (v1.6.1)** | Асинхронный пул горутин (`1–30`), jitter, экспоненциальный backoff, фоновая коалесцируемая запись экспортов (без O(N²) задержек), pause-учётный ETA/RPS, `PeerSession` singleflight и быстрый порядок этапов (`Stage 1 → 5+6 → параллельно t.me + NFT → 7`). |
 | **7-этапная fail-closed проверка + Fragment Oracle** | Конвейер `Fragment → Peer API (searchStarsRecipient) + Owners History (getOwnersHistory) → параллельно t.me / t.me/s/ и nft.fragment.com → Offer Oracle (initOfferRequest)` через один и тот же прокси-клиент и Kill Switch без аккаунта, с прогревом `PeerSession` прямо с Stage 1, локальным фильтром системных имён и предупреждением `*bot`. Кандидаты, прошедшие все этапы, получают бейдж `7/7` (`6/6` для 4-символьных). |
-| **Рабочий стол Catppuccin Mocha (v1.6.0)** | Двухпанельный workbench-интерфейс в палитре Catppuccin Mocha Winter (`#11111B` / `#181825` / `#1E1E2E`, акцент `#89B4FA`) без Node.js и CDN: точные DB-счётчики статусов, полноэкранная прокрутка таблицы с сортировкой колонок, клик-копирование `@username`, 1-клик `Повторить ошибки`, живой ETA, опциональный Web Audio сигнал, экспорт живых прокси, горячие клавиши (`Ctrl+Enter`, `/`, `Esc`) и сохранение настроек в `localStorage`. |
+| **Рабочий стол Catppuccin Mocha (v1.6.1)** | Двухпанельный workbench-интерфейс в палитре Catppuccin Mocha Winter (`#11111B` / `#181825` / `#1E1E2E`, акцент `#89B4FA`) без Node.js и CDN: точные DB-счётчики статусов, полноэкранная прокрутка таблицы с сортировкой колонок, клик-копирование `@username`, 1-клик `Повторить ошибки`, живой ETA, опциональный Web Audio сигнал, экспорт живых прокси, горячие клавиши (`Ctrl+Enter`, `/`, `Esc`) и сохранение настроек в `localStorage`. |
 | **Proxy Kill Switch и сетевая защита** | По умолчанию сервер слушает только `127.0.0.1` (`0.0.0.0` в Codespaces), защищён от CSRF (`http.CrossOriginProtection`), DNS rebinding (`Host` allowlist) и clickjacking (CSP + `X-Frame-Options`). `killSwitchDialer` с `net.Dialer.Control` проверяет резолвленный IP перед `connect()` (блокирует loopback, `0.0.0.0/8`, IMDS, CGNAT, NAT64 и приватные сети для публичных списков), а активный скан фиксирует режим прокси на старте. |
 | **Адаптивный менеджер прокси (EWMA + авто-восстановление)** | 13 проверенных источников с приоритетным ранжированием (`ProxyScrape v4`, `VPSLabCloud`, `Proxmint`, `HideIP`, `Monosans`, `IPLocate`, `Proxifly`), быстрая проверка `fragment.com/stars/buy` + `t.me` в едином бюджете таймаута, EWMA smooth weighted round-robin (`NextExcluding` на повторах), таймерный карантин с half-open авто-восстановлением и безопасный экспорт живых прокси без паролей (`GET /api/export/proxies.txt`). |
 | **Валидатор и генератор** | Zero-alloc валидатор Telegram (авто-очистка ссылок `https://t.me/...`, `fragment.com/username/...`), генератор стилей `brandable`/`cv`/`vc`/`mixed` и масок/паттернов (`cvcvc`, `ton_cvc`, `??\dev`) с однозапросным `GetCheckedSet` пропуском уже проверенных. |
@@ -95,7 +95,7 @@ go build -o bin/tg-checker ./cmd/server
 | `DATA_DIR` | `data` | Каталог базы SQLite (`history.db`) |
 | `EXPORT_DIR` | `exports` | Каталог экспортов (`available.txt`, `results.csv`, `results.json`) |
 
-## Как работает проверка в v1.6.0 и честное ограничение Telegram
+## Как работает проверка в v1.6.1 и честное ограничение Telegram
 
 Каждое имя проходит до семи сетевых этапов через один и тот же HTTP-клиент (один прокси, TCP Kill Switch, удалённый DNS, `Jar: nil`, без авторизации) и локальный фильтр системного резерва:
 
@@ -120,7 +120,7 @@ go build -o bin/tg-checker ./cmd/server
 
 - `Direct` отправляет запросы напрямую на `fragment.com`. Держите параллельность низкой (`1–3`) и оставляйте jitter `300–800 мс`.
 - `Свой .txt` принимает текст или файл `.txt`. Парсер отклоняет локальные, loopback, unspecified, link-local, multicast адреса и числовые/hex/octal обходы IPv4 (`127.*`, `0.0.0.0`, `localhost`, `localhost.`, `::1`, `::`, `::ffff:127.0.0.1`, `0x7f000001`, `0177.0.0.1`, `2130706433`). Логин и пароль маскируются в интерфейсе, логах, API и экспортах (`scheme://***@host:port`).
-- `GitHub списки` параллельно подтягивает прокси из 9 проверенных источников (Proxmint elite, Monosans HTTP/SOCKS5/SOCKS4, ProxyScrape v4 elite/SOCKS5, HideIP, Proxifly, IPLocate), приоритизирует лучшие источники и адаптивно проверяет оба хоста (`fragment.com` + `t.me`) до набора целевого числа живых прокси (по умолчанию `60`).
+- `GitHub списки` параллельно подтягивает прокси из 13 проверенных источников (Proxmint elite, Monosans HTTP/SOCKS5/SOCKS4, ProxyScrape v4 elite/SOCKS5, HideIP, VPSLabCloud, Proxifly, IPLocate), приоритизирует лучшие источники и адаптивно проверяет оба хоста (`fragment.com` + `t.me`) до набора целевого числа живых прокси (по умолчанию `60`).
 - HTTP-клиент работает со строгим TLS (`MinVersion: TLS 1.2`, проверка сертификатов включена), `Jar: nil` и не передаёт учётные данные прокси или токены авторизации ни на один домен. Анонимная CSRF-cookie `stel_ssid` используется изолированно только для этапов 5–7 `POST /api?hash=` на Fragment с запретом редиректов и никогда не уходит на `t.me` или `nft.fragment.com`.
 - Proxy Kill Switch активен в режимах `Свой .txt` и `GitHub списки`. Состояние защиты показывает бейдж в разделе прокси.
 - Экспорт `results.csv` нейтрализует формулы Excel (`=`, `+`, `-`, `@`, `\t`, `\r`) во всех строковых полях, включая невалидные `@`-имена. Веб-интерфейс строит динамический DOM через `document.createElement` и `textContent` без `innerHTML`.

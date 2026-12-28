@@ -751,3 +751,55 @@ func TestExporterWriteAllWithFetchAndCSVHardening(t *testing.T) {
 		}
 	}
 }
+
+func TestUpsertWithPrevAndVersion(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "ver.db"))
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer store.Close()
+
+	if v := store.Version(); v != 0 {
+		t.Fatalf("expected initial version 0, got %d", v)
+	}
+
+	prev, existed, err := store.UpsertWithPrev(context.Background(), model.CheckResult{
+		Username:  "Alpha",
+		Status:    model.StatusAvailable,
+		CheckedAt: "2026-12-28T00:00:00Z",
+	}, "s1")
+	if err != nil || existed || prev != "" {
+		t.Fatalf("first UpsertWithPrev: prev=%q existed=%v err=%v", prev, existed, err)
+	}
+	if store.Version() != 1 {
+		t.Fatalf("expected version 1, got %d", store.Version())
+	}
+
+	prev, existed, err = store.UpsertWithPrev(context.Background(), model.CheckResult{
+		Username:  "alpha",
+		Status:    model.StatusTaken,
+		CheckedAt: "2026-12-28T00:01:00Z",
+	}, "s2")
+	if err != nil || !existed || prev != model.StatusAvailable {
+		t.Fatalf("second UpsertWithPrev: prev=%q existed=%v err=%v", prev, existed, err)
+	}
+	if store.Version() != 2 {
+		t.Fatalf("expected version 2, got %d", store.Version())
+	}
+
+	if err := store.UpsertBatch(context.Background(), []model.CheckResult{
+		{Username: "beta1", Status: model.StatusInvalid, CheckedAt: "2026-12-28T00:02:00Z"},
+	}); err != nil {
+		t.Fatalf("UpsertBatch: %v", err)
+	}
+	if store.Version() != 3 {
+		t.Fatalf("expected version 3, got %d", store.Version())
+	}
+
+	if _, err := store.ClearAll(context.Background()); err != nil {
+		t.Fatalf("ClearAll: %v", err)
+	}
+	if store.Version() != 4 {
+		t.Fatalf("expected version 4, got %d", store.Version())
+	}
+}

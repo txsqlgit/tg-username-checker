@@ -85,7 +85,6 @@ func setupTestServer(t *testing.T, handler http.HandlerFunc) (*httptest.Server, 
 	cs := false
 	srv := New(Options{
 		Store:         store,
-		Exporter:      exporter,
 		ProxyMgr:      proxyMgr,
 		Engine:        eng,
 		Hub:           hub,
@@ -135,7 +134,7 @@ func TestHealthIndexAndErrors(t *testing.T) {
 	var health map[string]any
 	_ = json.NewDecoder(resp.Body).Decode(&health)
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK || health["status"] != "ok" || health["state"] != "idle" || health["version"] != "1.6.0" {
+	if resp.StatusCode != http.StatusOK || health["status"] != "ok" || health["state"] != "idle" || health["version"] != "1.6.1" {
 		t.Fatalf("unexpected health: status=%d body=%+v", resp.StatusCode, health)
 	}
 
@@ -547,7 +546,7 @@ func TestProxiesCheckDualTargetURLs(t *testing.T) {
 	mgr := proxies.NewManager(func(p *model.ProxyEntry, timeout time.Duration) (*http.Client, error) {
 		return &http.Client{Timeout: timeout}, nil
 	})
-	parsed, _, _ := mgr.LoadCustom("http://203.0.113.44:8080", "http")
+	parsed, _, _, _ := mgr.LoadCustom("http://203.0.113.44:8080", "http")
 	if parsed != 1 {
 		t.Fatalf("expected 1 proxy, got %d", parsed)
 	}

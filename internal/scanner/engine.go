@@ -50,6 +50,7 @@ type Options struct {
 	Store          *storage.Store
 	Exporter       *storage.Exporter
 	ProxyMgr       *proxies.Manager
+	Verifier       *fragment.Verifier
 	BaseURL        string
 	TmeBaseURL     string
 	NFTBaseURL     string
@@ -68,10 +69,7 @@ type Engine struct {
 	exporter       *storage.Exporter
 	exportCoord    *exportCoordinator
 	proxyMgr       *proxies.Manager
-	baseURL        string
-	tmeBaseURL     string
-	nftBaseURL     string
-	peerBaseURL    string
+	verifier       *fragment.Verifier
 	clientFactory  proxies.ClientFactory
 	requestTimeout time.Duration
 	retryBaseDelay time.Duration
@@ -92,6 +90,7 @@ type Engine struct {
 	lastRPSProcessed     int
 	sessionStatuses      map[string]model.Status
 	dbHydrated           bool
+	dbVersion            uint64
 	dbTotal              int
 	dbCounts             map[model.Status]int
 	stats                model.ScanStats
@@ -108,21 +107,30 @@ type Engine struct {
 
 // NewEngine constructs a scanner Engine with safe defaults.
 func NewEngine(opts Options) *Engine {
-	baseURL := strings.TrimRight(strings.TrimSpace(opts.BaseURL), "/")
-	if baseURL == "" {
-		baseURL = fragment.DefaultBaseURL
-	}
-	tmeBaseURL := strings.TrimRight(strings.TrimSpace(opts.TmeBaseURL), "/")
-	if tmeBaseURL == "" {
-		tmeBaseURL = fragment.DefaultTmeBaseURL
-	}
-	nftBaseURL := strings.TrimRight(strings.TrimSpace(opts.NFTBaseURL), "/")
-	if nftBaseURL == "" {
-		nftBaseURL = fragment.DefaultNFTBaseURL
-	}
-	peerBaseURL := strings.TrimRight(strings.TrimSpace(opts.PeerBaseURL), "/")
-	if peerBaseURL == "" && baseURL == fragment.DefaultBaseURL {
-		peerBaseURL = fragment.DefaultBaseURL
+	verifier := opts.Verifier
+	if verifier == nil {
+		baseURL := strings.TrimRight(strings.TrimSpace(opts.BaseURL), "/")
+		if baseURL == "" {
+			baseURL = fragment.DefaultBaseURL
+		}
+		tmeBaseURL := strings.TrimRight(strings.TrimSpace(opts.TmeBaseURL), "/")
+		if tmeBaseURL == "" {
+			tmeBaseURL = fragment.DefaultTmeBaseURL
+		}
+		nftBaseURL := strings.TrimRight(strings.TrimSpace(opts.NFTBaseURL), "/")
+		if nftBaseURL == "" {
+			nftBaseURL = fragment.DefaultNFTBaseURL
+		}
+		peerBaseURL := strings.TrimRight(strings.TrimSpace(opts.PeerBaseURL), "/")
+		if peerBaseURL == "" && baseURL == fragment.DefaultBaseURL {
+			peerBaseURL = fragment.DefaultBaseURL
+		}
+		verifier = fragment.NewVerifier(fragment.VerifierConfig{
+			FragmentBaseURL: baseURL,
+			TmeBaseURL:      tmeBaseURL,
+			NFTBaseURL:      nftBaseURL,
+			PeerBaseURL:     peerBaseURL,
+		})
 	}
 	factory := opts.ClientFactory
 	if factory == nil {
@@ -145,10 +153,7 @@ func NewEngine(opts Options) *Engine {
 		store:           opts.Store,
 		exporter:        opts.Exporter,
 		proxyMgr:        opts.ProxyMgr,
-		baseURL:         baseURL,
-		tmeBaseURL:      tmeBaseURL,
-		nftBaseURL:      nftBaseURL,
-		peerBaseURL:     peerBaseURL,
+		verifier:        verifier,
 		clientFactory:   factory,
 		requestTimeout:  reqTimeout,
 		retryBaseDelay:  retryBase,
@@ -170,30 +175,6 @@ func NewEngine(opts Options) *Engine {
 	return eng
 }
 
-// SetTmeBaseURL overrides the t.me base URL used for Stages 2-3 cross-verification.
-// Passing an empty string disables Stages 2-3 checks.
-func (e *Engine) SetTmeBaseURL(raw string) {
-	e.mu.Lock()
-	e.tmeBaseURL = strings.TrimRight(strings.TrimSpace(raw), "/")
-	e.mu.Unlock()
-}
-
-// SetNFTBaseURL overrides the nft.fragment.com base URL used for Stage 4 NFT checks.
-// Passing an empty string disables Stage 4 checks.
-func (e *Engine) SetNFTBaseURL(raw string) {
-	e.mu.Lock()
-	e.nftBaseURL = strings.TrimRight(strings.TrimSpace(raw), "/")
-	e.mu.Unlock()
-}
-
-// SetPeerBaseURL overrides the Fragment base URL used for Stages 5-7 Peer/Oracle checks.
-// Passing an empty string disables Stages 5-7 checks.
-func (e *Engine) SetPeerBaseURL(raw string) {
-	e.mu.Lock()
-	e.peerBaseURL = strings.TrimRight(strings.TrimSpace(raw), "/")
-	e.mu.Unlock()
-}
-
 // State returns the current engine state.
 func (e *Engine) State() model.ScanState {
 	e.mu.Lock()
@@ -202,11 +183,12 @@ func (e *Engine) State() model.ScanState {
 }
 
 // Stats returns a snapshot of the current scan statistics including hydrated DB totals.
+// It re-queries SQLite only when Store.Version() has diverged from the cached snapshot.
 func (e *Engine) Stats() model.ScanStats {
 	e.mu.Lock()
-	hydrated := e.dbHydrated
+	needsHydrate := e.store != nil && (!e.dbHydrated || e.store.Version() != e.dbVersion)
 	e.mu.Unlock()
-	if !hydrated && e.store != nil {
+	if needsHydrate {
 		e.hydrateDBCounts(context.Background())
 	}
 	e.mu.Lock()
@@ -278,7 +260,10 @@ func (e *Engine) Start(cfg model.ScanConfig) (queued, skippedChecked, invalidCou
 	runProxyMode := model.ProxyModeDirect
 	if e.proxyMgr != nil {
 		if cfg.ProxyMode != "" {
-			e.proxyMgr.SetMode(cfg.ProxyMode)
+			if err := e.proxyMgr.SetMode(cfg.ProxyMode); err != nil {
+				finishRun("")
+				return 0, 0, 0, err
+			}
 			e.emitProxyStats(e.proxyMgr.Stats())
 		}
 		runProxyMode = e.proxyMgr.Mode()
@@ -654,6 +639,10 @@ func (e *Engine) ClearHistory(ctx context.Context) (int64, error) {
 
 	e.rescanCache.closeIdle()
 
+	var dbVer uint64
+	if e.store != nil {
+		dbVer = e.store.Version()
+	}
 	e.mu.Lock()
 	e.sessionID = ""
 	e.startedAt = time.Time{}
@@ -670,6 +659,7 @@ func (e *Engine) ClearHistory(ctx context.Context) (int64, error) {
 	e.sessionStatuses = make(map[string]model.Status)
 	e.dbCounts = make(map[model.Status]int)
 	e.dbTotal = 0
+	e.dbVersion = dbVer
 	e.dbHydrated = true
 	e.stats = model.ScanStats{State: model.ScanStateIdle}
 	stats := e.snapshotStatsLocked()
@@ -792,12 +782,7 @@ func (e *Engine) executeCheck(
 		}
 		retryable = true
 	} else {
-		e.mu.Lock()
-		tmeBase := e.tmeBaseURL
-		nftBase := e.nftBaseURL
-		peerBase := e.peerBaseURL
-		e.mu.Unlock()
-		res = fragment.CheckUsernameDeepWithPeer(ctx, client, peerSess, e.baseURL, tmeBase, nftBase, peerBase, username, isFourChar)
+		res = e.verifier.Check(ctx, client, peerSess, username, isFourChar)
 		res.ProxyUsed = proxyDisp
 		retryable = isRetryableStatus(res)
 	}
@@ -912,19 +897,24 @@ func (e *Engine) finalizeResult(res model.CheckResult, sessionID string, forceEx
 	var (
 		hadPrevInDB  bool
 		prevDBStatus model.Status
+		upsertOK     bool
 	)
 	if e.store != nil {
-		if existing, err := e.store.GetByUsername(context.Background(), res.Username); err == nil && existing != nil {
-			hadPrevInDB = true
-			prevDBStatus = existing.Status
-		}
-		if err := e.store.Upsert(context.Background(), res, sessionID); err != nil {
+		prev, existed, err := e.store.UpsertWithPrev(context.Background(), res, sessionID)
+		if err != nil {
 			e.emitLog("ERROR", fmt.Sprintf("SQLite upsert failed for @%s: %v", res.Username, err))
+		} else {
+			prevDBStatus = prev
+			hadPrevInDB = existed
+			upsertOK = true
 		}
 	}
 
 	e.mu.Lock()
 	e.recordSessionStatusLocked(res.Username, res.Status, hadPrevInDB, prevDBStatus)
+	if upsertOK && e.dbHydrated && e.store != nil && e.store.Version() == e.dbVersion+1 {
+		e.dbVersion++
+	}
 	stats := e.snapshotStatsLocked()
 	e.mu.Unlock()
 
@@ -979,6 +969,9 @@ func (e *Engine) computeRetryDelay(attempt int, status model.Status, jitterMinMS
 }
 
 func isRetryableStatus(res model.CheckResult) bool {
+	if res.NonRetryable {
+		return false
+	}
 	switch res.Status {
 	case model.StatusRateLimited, model.StatusError:
 		return true

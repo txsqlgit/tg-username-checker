@@ -163,9 +163,9 @@ func TestParseListRejectsLocalAndUnsafeHosts(t *testing.T) {
 func TestCredentialMaskingInJSONAndStats(t *testing.T) {
 	mgr := NewManager(nil)
 	mgr.SetMode(model.ProxyModeCustom)
-	parsed, rejected, dupes := mgr.LoadCustom("http://superuser:topsecret99@198.51.100.10:8080", "http")
-	if parsed != 1 || rejected != 0 || dupes != 0 {
-		t.Fatalf("unexpected load result: parsed=%d rejected=%d dupes=%d", parsed, rejected, dupes)
+	parsed, rejected, dupes, err := mgr.LoadCustom("http://superuser:topsecret99@198.51.100.10:8080", "http")
+	if err != nil || parsed != 1 || rejected != 0 || dupes != 0 {
+		t.Fatalf("unexpected load result: parsed=%d rejected=%d dupes=%d err=%v", parsed, rejected, dupes, err)
 	}
 
 	stats := mgr.Stats()
@@ -199,9 +199,9 @@ func TestRotationQuarantineAndDuplicateUsers(t *testing.T) {
 	mgr.SetMode(model.ProxyModeCustom)
 
 	// Two entries share host:port with different users -> same masked Display, distinct canonical keys!
-	parsed, _, _ := mgr.LoadCustom("http://u1:p1@203.0.113.1:8080\nhttp://u2:p2@203.0.113.1:8080\nhttp://203.0.113.2:8080", "http")
-	if parsed != 3 {
-		t.Fatalf("expected 3 entries, got %d", parsed)
+	parsed, _, _, err := mgr.LoadCustom("http://u1:p1@203.0.113.1:8080\nhttp://u2:p2@203.0.113.1:8080\nhttp://203.0.113.2:8080", "http")
+	if err != nil || parsed != 3 {
+		t.Fatalf("expected 3 entries, got %d (err=%v)", parsed, err)
 	}
 
 	// Quarantine ONLY the first user using EntryKey.
@@ -645,17 +645,6 @@ func TestHealthCheckFactoryErrorMarksDead(t *testing.T) {
 	stats := mgr.HealthCheck(context.Background(), "http://127.0.0.1:1", 10, time.Second, nil)
 	if stats.Alive != 0 {
 		t.Fatalf("expected 0 alive when factory fails, got %d", stats.Alive)
-	}
-}
-
-func TestDefaultGitHubURLsDerivedFromSources(t *testing.T) {
-	if len(DefaultProxySources) == 0 || len(DefaultGitHubURLs) != len(DefaultProxySources) {
-		t.Fatalf("DefaultGitHubURLs len=%d != DefaultProxySources len=%d", len(DefaultGitHubURLs), len(DefaultProxySources))
-	}
-	for i, s := range DefaultProxySources {
-		if DefaultGitHubURLs[i] != s.URL {
-			t.Fatalf("mismatch at %d: %q != %q", i, DefaultGitHubURLs[i], s.URL)
-		}
 	}
 }
 
@@ -1262,12 +1251,14 @@ func TestHealthCheckInProgressGuardsAndFailedLatencyPreserved(t *testing.T) {
 	if _, _, _, err := mgr.FetchGitHub(context.Background(), nil); !errors.Is(err, ErrHealthCheckInProgress) {
 		t.Fatalf("expected ErrHealthCheckInProgress from FetchGitHub, got %v", err)
 	}
-	if p, r, d := mgr.LoadCustom("http://198.51.100.99:8080", "http"); p != 0 || r != 0 || d != 0 {
-		t.Fatalf("expected LoadCustom ignored during health check, got %d/%d/%d", p, r, d)
+	if p, r, d, err := mgr.LoadCustom("http://198.51.100.99:8080", "http"); !errors.Is(err, ErrHealthCheckInProgress) || p != 0 || r != 0 || d != 0 {
+		t.Fatalf("expected ErrHealthCheckInProgress from LoadCustom, got %d/%d/%d err=%v", p, r, d, err)
 	}
-	mgr.SetMode(model.ProxyModeDirect)
+	if err := mgr.SetMode(model.ProxyModeDirect); !errors.Is(err, ErrHealthCheckInProgress) {
+		t.Fatalf("expected ErrHealthCheckInProgress from SetMode, got %v", err)
+	}
 	if mgr.Mode() != model.ProxyModeCustom {
-		t.Fatalf("expected SetMode ignored during health check, got %s", mgr.Mode())
+		t.Fatalf("expected SetMode rejected during health check, got %s", mgr.Mode())
 	}
 
 	close(release)
@@ -1296,5 +1287,24 @@ func TestDefaultHTTPClientFactorySanitizesError(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "supersecret") || strings.Contains(err.Error(), "alice") {
 		t.Fatalf("error leaked credentials: %v", err)
+	}
+}
+
+func TestLoadCustomAndActivatePreservesExistingOnInvalidInput(t *testing.T) {
+	mgr := NewManager(nil)
+	parsed, rejected, _, err := mgr.LoadCustomAndActivate("http://198.51.100.10:8080", "http")
+	if err != nil || parsed != 1 || rejected != 0 {
+		t.Fatalf("initial LoadCustomAndActivate: parsed=%d rejected=%d err=%v", parsed, rejected, err)
+	}
+	if mgr.Mode() != model.ProxyModeCustom {
+		t.Fatalf("expected custom mode activated, got %s", mgr.Mode())
+	}
+
+	parsed, rejected, _, err = mgr.LoadCustomAndActivate("not-a-proxy\n127.0.0.1:8080\n", "http")
+	if err != nil || parsed != 0 || rejected != 2 {
+		t.Fatalf("invalid LoadCustomAndActivate: parsed=%d rejected=%d err=%v", parsed, rejected, err)
+	}
+	if mgr.Stats().Total != 1 {
+		t.Fatalf("expected existing custom pool preserved (total=1), got %+v", mgr.Stats())
 	}
 }

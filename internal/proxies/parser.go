@@ -10,6 +10,7 @@ import (
 	"unicode"
 
 	"github.com/k3bit/tg-username-checker/internal/model"
+	"github.com/k3bit/tg-username-checker/internal/netguard"
 )
 
 // NormalizeDefaultScheme normalizes the default proxy scheme to one of the
@@ -311,7 +312,7 @@ func validateHost(host string, blockPrivate bool) (string, bool) {
 		if addr.Zone() != "" {
 			return "", false
 		}
-		if isDisallowedAddr(addr, blockPrivate) || isDisallowedAddr(addr.Unmap(), blockPrivate) {
+		if netguard.IsDisallowedIP(addr, blockPrivate) {
 			return "", false
 		}
 		return addr.String(), true
@@ -367,38 +368,6 @@ func allNumericLabels(labels []string) bool {
 		}
 	}
 	return true
-}
-
-var (
-	prefixThisNetwork   = netip.MustParsePrefix("0.0.0.0/8")
-	prefixCGNAT         = netip.MustParsePrefix("100.64.0.0/10")
-	prefixBroadcastIPv4 = netip.MustParsePrefix("255.255.255.255/32")
-	prefixNAT64         = netip.MustParsePrefix("64:ff9b::/96")
-	addrAWSIPv6IMDS     = netip.MustParseAddr("fd00:ec2::254")
-)
-
-func isDisallowedAddr(addr netip.Addr, blockPrivate bool) bool {
-	if !addr.IsValid() {
-		return true
-	}
-	if addr.IsLoopback() ||
-		addr.IsUnspecified() ||
-		addr.IsLinkLocalUnicast() ||
-		addr.IsLinkLocalMulticast() ||
-		addr.IsMulticast() {
-		return true
-	}
-	if prefixThisNetwork.Contains(addr) ||
-		prefixCGNAT.Contains(addr) ||
-		prefixBroadcastIPv4.Contains(addr) ||
-		prefixNAT64.Contains(addr) ||
-		addr == addrAWSIPv6IMDS {
-		return true
-	}
-	if blockPrivate && addr.IsPrivate() {
-		return true
-	}
-	return false
 }
 
 func isDigitsAndDots(s string) bool {

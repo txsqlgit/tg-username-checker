@@ -57,6 +57,7 @@ type CheckResult struct {
 	ProxyUsed       string `json:"proxy_used"`
 	LatencyMS       int64  `json:"latency_ms"`
 	Stage1LatencyMS int64  `json:"-"`
+	NonRetryable    bool   `json:"-"`
 	IsFourChar      bool   `json:"is_four_char"`
 	CheckedAt       string `json:"checked_at"`
 }

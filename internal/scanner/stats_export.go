@@ -164,6 +164,7 @@ func (e *Engine) hydrateDBCounts(ctx context.Context) {
 	if e.store == nil {
 		return
 	}
+	verBefore := e.store.Version()
 	counts, err := e.store.CountByStatus(ctx, "")
 	if err != nil {
 		return
@@ -176,6 +177,7 @@ func (e *Engine) hydrateDBCounts(ctx context.Context) {
 	e.mu.Lock()
 	e.dbCounts = counts
 	e.dbTotal = total
+	e.dbVersion = verBefore
 	e.dbHydrated = true
 	e.mu.Unlock()
 }

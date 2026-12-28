@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark">
 <title>TG Username Checker</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='0' y2='1'%3E%3Cstop offset='0' stop-color='%231E1E2E'/%3E%3Cstop offset='1' stop-color='%2311111B'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect x='4' y='4' width='56' height='56' rx='14' fill='url(%23g)' stroke='%23313244' stroke-width='2'/%3E%3Cpath d='M45.5 30A16 16 0 1 0 38.4 43.3' fill='none' stroke='%2389B4FA' stroke-width='5.2' stroke-linecap='round'/%3E%3Ccircle cx='29.5' cy='30' r='7.5' fill='none' stroke='%2389B4FA' stroke-width='5'/%3E%3Cpath d='M37 24v6.5a4.2 4.2 0 0 0 8.5 0V30' fill='none' stroke='%2389B4FA' stroke-width='5' stroke-linecap='round'/%3E%3Ccircle cx='47.5' cy='47.5' r='11' fill='%23A6E3A1' stroke='%2311111B' stroke-width='3.2'/%3E%3Cpath d='M42.8 47.9l3.5 3.6 6.2-7.2' fill='none' stroke='%2311111B' stroke-width='3.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
 <style>
   :root {
     /* Catppuccin Mocha 3-Layer Antigravity Spatial Palette */
@@ -2213,6 +2214,20 @@
     }
   }
 
+  function formatProxyTabCount(alive, total, mode) {
+    if (alive > 0) return String(alive);
+    if (total > 0) return '0/' + total;
+    if (mode === 'direct') return 'Direct';
+    return '0';
+  }
+
+  function proxyBadgeTone(isHealthy, alive, total) {
+    if (isHealthy) return 'tone-ok';
+    if (alive > 0) return 'tone-info';
+    if (total > 0) return 'tone-warn';
+    return 'muted';
+  }
+
   function renderProxyStats() {
     const ps = state.proxyStats || emptyProxyStats();
     if (ps.mode) setProxyModeUI(ps.mode);
@@ -2225,9 +2240,7 @@
     const bestLat = Number(ps.best_latency_ms) || 0;
     const avgLat = Number(ps.avg_latency_ms) || 0;
 
-    $('proxyTabCount').textContent = alive > 0
-      ? String(alive)
-      : (total > 0 ? ('0/' + total) : (ps.mode === 'direct' ? 'Direct' : '0'));
+    $('proxyTabCount').textContent = formatProxyTabCount(alive, total, ps.mode);
 
     const badge = $('proxyLiveBadge');
     const recSuffix = (quarantined > 0 && nextRecSec > 0) ? (', восст. ' + formatETA(nextRecSec)) : '';
@@ -2236,7 +2249,7 @@
     const isHealthy = ps.mode === 'custom'
       ? (alive > 0 && alive === total)
       : (alive >= healthyTarget);
-    badge.className = 'tnum meta-inline ' + (isHealthy ? 'tone-ok' : alive > 0 ? 'tone-info' : total > 0 ? 'tone-warn' : 'muted');
+    badge.className = 'tnum meta-inline ' + proxyBadgeTone(isHealthy, alive, total);
 
     const expBtn = $('btnExportProxies');
     if (expBtn) {
@@ -2595,11 +2608,22 @@
       const arrow = btn.querySelector('.th-sort-arrow');
       const active = col === state.sortBy;
       btn.classList.toggle('active', active);
+      let ariaSort = 'none';
+      let arrowText = '';
+      if (active) {
+        if (state.sortDir === 'asc') {
+          ariaSort = 'ascending';
+          arrowText = '↑';
+        } else {
+          ariaSort = 'descending';
+          arrowText = '↓';
+        }
+      }
       if (th) {
-        th.setAttribute('aria-sort', active ? (state.sortDir === 'asc' ? 'ascending' : 'descending') : 'none');
+        th.setAttribute('aria-sort', ariaSort);
       }
       if (arrow) {
-        arrow.textContent = active ? (state.sortDir === 'asc' ? '↑' : '↓') : '';
+        arrow.textContent = arrowText;
       }
     });
   }
@@ -3177,7 +3201,13 @@
         upsertResult(updated, false);
         const isErr = updated.status === 'ERROR' || updated.status === 'BLOCKED' || updated.status === 'RATE_LIMITED';
         const suffix = isErr && updated.details ? (': ' + updated.details) : '';
-        toast('@' + key + ' -> ' + updated.status + suffix, updated.status === 'AVAILABLE' ? 'ok' : isErr ? 'err' : 'info');
+        let tone = 'info';
+        if (updated.status === 'AVAILABLE') {
+          tone = 'ok';
+        } else if (isErr) {
+          tone = 'err';
+        }
+        toast('@' + key + ' -> ' + updated.status + suffix, tone);
       }
     } catch (err) {
       toast('Ошибка перепроверки @' + key + ': ' + err.message, 'err');

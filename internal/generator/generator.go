@@ -107,7 +107,7 @@ func GenerateContext(ctx context.Context, cfg model.GeneratorConfig, skipFn func
 	usePattern := cfg.Pattern != ""
 	if usePattern {
 		var ok bool
-		pat, ok = compilePattern(strings.ToLower(cfg.Pattern), prefix, suffix, cfg.Include4Char)
+		pat, ok = compilePattern(strings.ToLower(cfg.Pattern), prefix, suffix)
 		if !ok {
 			return nil, 0
 		}
@@ -199,48 +199,37 @@ func GenerateContext(ctx context.Context, cfg model.GeneratorConfig, skipFn func
 	return usernames, skippedChecked
 }
 
-func isValidAffixPrefix(prefix string) bool {
-	if prefix == "" {
-		return true
-	}
-	if len(prefix) > maxUsernameLen {
-		return false
-	}
-	if prefix[0] >= '0' && prefix[0] <= '9' || prefix[0] == '_' {
-		return false
-	}
-	for i := 0; i < len(prefix); i++ {
-		c := prefix[i]
+func hasValidAffixChars(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
 		if !isAllowedChar(c) {
 			return false
 		}
-		if c == '_' && i > 0 && prefix[i-1] == '_' {
+		if c == '_' && i > 0 && s[i-1] == '_' {
 			return false
 		}
 	}
 	return true
 }
 
+func isValidAffixPrefix(prefix string) bool {
+	if prefix == "" {
+		return true
+	}
+	if len(prefix) > maxUsernameLen || (prefix[0] >= '0' && prefix[0] <= '9') || prefix[0] == '_' {
+		return false
+	}
+	return hasValidAffixChars(prefix)
+}
+
 func isValidAffixSuffix(suffix string) bool {
 	if suffix == "" {
 		return true
 	}
-	if len(suffix) > maxUsernameLen {
+	if len(suffix) > maxUsernameLen || suffix[len(suffix)-1] == '_' {
 		return false
 	}
-	if suffix[len(suffix)-1] == '_' {
-		return false
-	}
-	for i := 0; i < len(suffix); i++ {
-		c := suffix[i]
-		if !isAllowedChar(c) {
-			return false
-		}
-		if c == '_' && i > 0 && suffix[i-1] == '_' {
-			return false
-		}
-	}
-	return true
+	return hasValidAffixChars(suffix)
 }
 
 func isAllowedChar(c byte) bool {
@@ -255,7 +244,7 @@ func isAllowedChar(c byte) bool {
 //   - '?': alphanumeric (a-z, 0-9)
 //   - '\<ch>': escaped literal character
 //   - any other ASCII [a-z0-9_]: literal character
-func compilePattern(raw, prefix, suffix string, include4Char bool) ([]patternToken, bool) {
+func compilePattern(raw, prefix, suffix string) ([]patternToken, bool) {
 	tokens := make([]patternToken, 0, len(raw))
 	for i := 0; i < len(raw); i++ {
 		ch := raw[i]
@@ -323,14 +312,12 @@ func compilePattern(raw, prefix, suffix string, include4Char bool) ([]patternTok
 		}
 	}
 
-	_ = include4Char
 	return tokens, true
 }
 
-func buildFromPattern(prefix, suffix string, pat []patternToken, style string, pools charPools) string {
-	buf := make([]byte, len(pat))
-	cons := pools.consonants
-	vowels := pools.vowels
+func effectiveCharPools(style string, pools charPools) (cons, vowels []byte) {
+	cons = pools.consonants
+	vowels = pools.vowels
 	if style == "brandable" {
 		if len(pools.brandCons) > 0 {
 			cons = pools.brandCons
@@ -339,6 +326,22 @@ func buildFromPattern(prefix, suffix string, pat []patternToken, style string, p
 			vowels = pools.brandVowels
 		}
 	}
+	return cons, vowels
+}
+
+func pickStyledLetter(style string, pools charPools) byte {
+	if style == "brandable" && len(pools.brandCons) > 0 && len(pools.brandVowels) > 0 {
+		if rand.IntN(10) < 4 {
+			return pools.brandVowels[rand.IntN(len(pools.brandVowels))]
+		}
+		return pools.brandCons[rand.IntN(len(pools.brandCons))]
+	}
+	return pools.letters[rand.IntN(len(pools.letters))]
+}
+
+func buildFromPattern(prefix, suffix string, pat []patternToken, style string, pools charPools) string {
+	buf := make([]byte, len(pat))
+	cons, vowels := effectiveCharPools(style, pools)
 	digits := pools.digits
 	if len(digits) == 0 {
 		digits = []byte(defaultDigits)
@@ -353,29 +356,15 @@ func buildFromPattern(prefix, suffix string, pat []patternToken, style string, p
 		case tokVowel:
 			buf[i] = vowels[rand.IntN(len(vowels))]
 		case tokLetter:
-			if style == "brandable" && len(pools.brandCons) > 0 && len(pools.brandVowels) > 0 {
-				if rand.IntN(10) < 4 {
-					buf[i] = pools.brandVowels[rand.IntN(len(pools.brandVowels))]
-				} else {
-					buf[i] = pools.brandCons[rand.IntN(len(pools.brandCons))]
-				}
-			} else {
-				buf[i] = pools.letters[rand.IntN(len(pools.letters))]
-			}
+			buf[i] = pickStyledLetter(style, pools)
 		case tokDigit:
 			buf[i] = digits[rand.IntN(len(digits))]
 		case tokAlnum:
 			mustBeLetter := i == 0 && prefix == ""
 			if !mustBeLetter && rand.IntN(4) == 0 {
 				buf[i] = digits[rand.IntN(len(digits))]
-			} else if style == "brandable" && len(pools.brandCons) > 0 && len(pools.brandVowels) > 0 {
-				if rand.IntN(10) < 4 {
-					buf[i] = pools.brandVowels[rand.IntN(len(pools.brandVowels))]
-				} else {
-					buf[i] = pools.brandCons[rand.IntN(len(pools.brandCons))]
-				}
 			} else {
-				buf[i] = pools.letters[rand.IntN(len(pools.letters))]
+				buf[i] = pickStyledLetter(style, pools)
 			}
 		}
 	}
@@ -493,16 +482,7 @@ func buildCandidate(
 		startVowel = rand.IntN(4) == 0
 	}
 
-	cons := pools.consonants
-	vowels := pools.vowels
-	if style == "brandable" {
-		if len(pools.brandCons) > 0 {
-			cons = pools.brandCons
-		}
-		if len(pools.brandVowels) > 0 {
-			vowels = pools.brandVowels
-		}
-	}
+	cons, vowels := effectiveCharPools(style, pools)
 
 	buf := make([]byte, midLen)
 	usedUnderscore := strings.Contains(prefix, "_") || strings.Contains(suffix, "_")

@@ -8,11 +8,13 @@ import (
 	"io"
 	"math/big"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 
 	"github.com/k3bit/tg-username-checker/internal/model"
+	"github.com/k3bit/tg-username-checker/internal/netguard"
 )
 
 // ProxySource defines a curated public proxy list with its default protocol
@@ -113,18 +115,6 @@ var DefaultProxySources = []ProxySource{
 	},
 }
 
-// DefaultGitHubURLs is derived from DefaultProxySources to maintain a single
-// source of truth while keeping backward compatibility with callers.
-var DefaultGitHubURLs = sourceURLs(DefaultProxySources)
-
-func sourceURLs(sources []ProxySource) []string {
-	out := make([]string, len(sources))
-	for i, s := range sources {
-		out[i] = s.URL
-	}
-	return out
-}
-
 // FetchGitHub downloads free proxy lists from urls (or DefaultProxySources when
 // urls is empty), parses and deduplicates them concurrently, interleaves entries
 // by source priority tier with cryptographic intra-source shuffling, and replaces
@@ -153,6 +143,58 @@ func (m *Manager) FetchGitHub(ctx context.Context, urls []string) (fetched, reje
 // proxies from the supplied sources, replacing the GitHub pool on partial or
 // full success.
 func (m *Manager) FetchSources(ctx context.Context, sources []ProxySource) (fetched, rejected, duplicates int, err error) {
+	return m.fetchSourcesInternal(ctx, sources, false)
+}
+
+// FetchAndCheck downloads free proxy lists from urls (or DefaultProxySources
+// when empty), atomically replaces and activates the GitHub pool, and
+// optionally runs a health check using opts.
+func (m *Manager) FetchAndCheck(
+	ctx context.Context,
+	urls []string,
+	healthCheck bool,
+	opts HealthCheckOptions,
+) (fetched, rejected, duplicates int, stats model.ProxyStats, err error) {
+	sources := DefaultProxySources
+	if len(urls) > 0 {
+		sources = urlsToSources(urls)
+	}
+	fetched, rejected, duplicates, err = m.fetchSourcesInternal(ctx, sources, true)
+	if err != nil {
+		return 0, 0, 0, model.ProxyStats{}, err
+	}
+	if healthCheck {
+		if opts.TargetAlive <= 0 {
+			opts.TargetAlive = DefaultTargetAlive
+		}
+		stats = m.Check(ctx, opts)
+		return fetched, rejected, duplicates, stats, nil
+	}
+	stats = m.Stats()
+	if opts.OnProgress != nil {
+		opts.OnProgress(stats)
+	}
+	return fetched, rejected, duplicates, stats, nil
+}
+
+func urlsToSources(urls []string) []ProxySource {
+	sources := make([]ProxySource, 0, len(urls))
+	for i, rawURL := range urls {
+		trimmed := strings.TrimSpace(rawURL)
+		if trimmed == "" {
+			continue
+		}
+		sources = append(sources, ProxySource{
+			Name:          fmt.Sprintf("custom-source-%d", i+1),
+			URL:           trimmed,
+			DefaultScheme: "http",
+			Priority:      1,
+		})
+	}
+	return sources
+}
+
+func (m *Manager) fetchSourcesInternal(ctx context.Context, sources []ProxySource, activateMode bool) (fetched, rejected, duplicates int, err error) {
 	if len(sources) == 0 {
 		return 0, 0, 0, errors.New("no proxy sources configured")
 	}
@@ -282,18 +324,16 @@ func (m *Manager) FetchSources(ctx context.Context, sources []ProxySource) (fetc
 		return 0, 0, 0, ErrHealthCheckInProgress
 	}
 	m.github = newProxyPool(entries)
+	if activateMode {
+		m.mode = model.ProxyModeGitHub
+	}
 	m.mu.Unlock()
 
 	return len(entries), rejected, duplicates, nil
 }
 
 func interleaveByPriority(tierOrder []int, tiers map[int][][]model.ProxyEntry) []model.ProxyEntry {
-	// Insertion sort small tierOrder ascending (typically 1-3 tiers).
-	for i := 1; i < len(tierOrder); i++ {
-		for j := i; j > 0 && tierOrder[j] < tierOrder[j-1]; j-- {
-			tierOrder[j], tierOrder[j-1] = tierOrder[j-1], tierOrder[j]
-		}
-	}
+	slices.Sort(tierOrder)
 
 	total := 0
 	for _, p := range tierOrder {
@@ -353,7 +393,7 @@ func fetchListBody(ctx context.Context, client *http.Client, listURL string) (st
 	if err != nil {
 		return "", err
 	}
-	req.Header.Set("User-Agent", defaultBrowserUserAgent)
+	req.Header.Set("User-Agent", netguard.DefaultUserAgent)
 
 	resp, err := client.Do(req)
 	if err != nil {

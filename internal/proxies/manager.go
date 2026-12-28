@@ -2,23 +2,21 @@ package proxies
 
 import (
 	"context"
-	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
 	"math"
 	"net"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/k3bit/tg-username-checker/internal/model"
+	"github.com/k3bit/tg-username-checker/internal/netguard"
 )
 
 const (
@@ -43,7 +41,6 @@ const (
 	ewmaAlpha                    = 0.25
 	maxSampleSize                = 60
 	progressEmitInterval         = 150 * time.Millisecond
-	defaultBrowserUserAgent      = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 
 // ErrHealthCheckInProgress is returned when a pool mutation or fetch is
@@ -73,14 +70,6 @@ var (
 		60 * time.Minute,
 	}
 )
-
-var cloudflareMarkers = []string{
-	"cf-browser-verification",
-	"challenge-platform",
-	"just a moment...",
-	"attention required! | cloudflare",
-	"cf-turnstile",
-}
 
 // ClientFactory builds an HTTP client configured to route through the provided proxy.
 // Decoupling via this function avoids an import cycle with internal/fragment.
@@ -186,14 +175,25 @@ func (m *Manager) IsChecking() bool {
 	return m.checking
 }
 
+// HealthCheckOptions configures a proxy health-check run.
+type HealthCheckOptions struct {
+	TargetURLs  []string
+	Limit       int
+	TargetAlive int
+	Timeout     time.Duration
+	OnProgress  func(model.ProxyStats)
+}
+
 // SetMode switches the active proxy mode while preserving loaded pools.
-// It is ignored while a health check is actively running to prevent mid-check pool swaps.
-func (m *Manager) SetMode(mode model.ProxyMode) {
+// Returns ErrHealthCheckInProgress if a health check is actively running.
+func (m *Manager) SetMode(mode model.ProxyMode) error {
 	m.mu.Lock()
-	if !m.checking {
-		m.mode = mode.Normalize()
+	defer m.mu.Unlock()
+	if m.checking {
+		return ErrHealthCheckInProgress
 	}
-	m.mu.Unlock()
+	m.mode = mode.Normalize()
+	return nil
 }
 
 // Mode returns the current proxy mode.
@@ -204,19 +204,34 @@ func (m *Manager) Mode() model.ProxyMode {
 }
 
 // LoadCustom parses and replaces the custom proxy pool without affecting the GitHub pool.
-// If a health check is actively running, the pool is left untouched and (0, 0, 0) is returned.
-func (m *Manager) LoadCustom(raw, defaultScheme string) (parsed, rejected, duplicates int) {
+// Returns ErrHealthCheckInProgress if a health check is actively running.
+// Non-empty input that parses to zero valid proxies preserves the existing pool.
+func (m *Manager) LoadCustom(raw, defaultScheme string) (parsed, rejected, duplicates int, err error) {
+	return m.loadCustomInternal(raw, defaultScheme, false)
+}
+
+// LoadCustomAndActivate parses and replaces the custom proxy pool and atomically
+// activates custom mode when at least one valid proxy is parsed.
+func (m *Manager) LoadCustomAndActivate(raw, defaultScheme string) (parsed, rejected, duplicates int, err error) {
+	return m.loadCustomInternal(raw, defaultScheme, true)
+}
+
+func (m *Manager) loadCustomInternal(raw, defaultScheme string, activate bool) (parsed, rejected, duplicates int, err error) {
 	entries, rejected, duplicates := ParseList(raw, defaultScheme)
 
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	if m.checking {
-		m.mu.Unlock()
-		return 0, 0, 0
+		return 0, 0, 0, ErrHealthCheckInProgress
+	}
+	if strings.TrimSpace(raw) != "" && len(entries) == 0 {
+		return 0, rejected, duplicates, nil
 	}
 	m.custom = newProxyPool(entries)
-	m.mu.Unlock()
-
-	return len(entries), rejected, duplicates
+	if activate && len(entries) > 0 {
+		m.mode = model.ProxyModeCustom
+	}
+	return len(entries), rejected, duplicates, nil
 }
 
 // HealthCheck probes up to limit proxies from the active pool against targetURL
@@ -249,10 +264,7 @@ func (m *Manager) HealthCheckTargets(
 	return m.HealthCheckWithTarget(ctx, targetURLs, limit, 0, timeout, onProgress)
 }
 
-// HealthCheckWithTarget probes up to limit proxies sequentially across all
-// targetURLs under a single shared timeout budget per proxy. When targetAlive > 0,
-// probing stops early via context cancellation as soon as targetAlive proxies pass
-// all targets, so dead tail sockets abort promptly without overwriting unchecked entries.
+// HealthCheckWithTarget delegates to Check.
 func (m *Manager) HealthCheckWithTarget(
 	ctx context.Context,
 	targetURLs []string,
@@ -261,7 +273,25 @@ func (m *Manager) HealthCheckWithTarget(
 	timeout time.Duration,
 	onProgress func(model.ProxyStats),
 ) model.ProxyStats {
-	targetsList := normalizeTargetURLs(targetURLs)
+	return m.Check(ctx, HealthCheckOptions{
+		TargetURLs:  targetURLs,
+		Limit:       limit,
+		TargetAlive: targetAlive,
+		Timeout:     timeout,
+		OnProgress:  onProgress,
+	})
+}
+
+// Check probes up to opts.Limit proxies sequentially across opts.TargetURLs.
+// When opts.TargetAlive > 0, probing stops early via context cancellation as
+// soon as opts.TargetAlive proxies pass all targets, without overwriting
+// canceled in-flight probes as dead or checked.
+func (m *Manager) Check(ctx context.Context, opts HealthCheckOptions) model.ProxyStats {
+	targetsList := normalizeTargetURLs(opts.TargetURLs)
+	limit := opts.Limit
+	targetAlive := opts.TargetAlive
+	timeout := opts.Timeout
+	onProgress := opts.OnProgress
 	if limit <= 0 {
 		limit = defaultHealthCheckLimit
 	}
@@ -912,9 +942,7 @@ func probeSingleTarget(
 	if err != nil {
 		return false, 0
 	}
-	req.Header.Set("User-Agent", defaultBrowserUserAgent)
-	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
+	netguard.SetBrowserHeaders(req)
 
 	start := time.Now()
 	resp, err := client.Do(req)
@@ -932,7 +960,7 @@ func probeSingleTarget(
 		return false, latency
 	}
 	body := string(bodyBytes)
-	if hasCloudflareMarker(body) {
+	if netguard.ContainsCloudflareMarker(body) {
 		return false, latency
 	}
 	if !isExpectedTargetBody(targetURL, body) {
@@ -959,30 +987,7 @@ func isExpectedTargetBody(targetURL, body string) bool {
 	}
 }
 
-func hasCloudflareMarker(body string) bool {
-	lower := strings.ToLower(body)
-	for _, marker := range cloudflareMarkers {
-		if strings.Contains(lower, marker) {
-			return true
-		}
-	}
-	return false
-}
-
-func strictPublicDialControl(network, address string, _ syscall.RawConn) error {
-	host, _, err := net.SplitHostPort(address)
-	if err != nil {
-		return fmt.Errorf("ssrf guard: invalid peer address")
-	}
-	addr, err := netip.ParseAddr(host)
-	if err != nil {
-		return fmt.Errorf("ssrf guard: unparseable peer address")
-	}
-	if isDisallowedAddr(addr, true) || isDisallowedAddr(addr.Unmap(), true) {
-		return fmt.Errorf("ssrf guard: blocked disallowed address %s", addr.String())
-	}
-	return nil
-}
+var strictPublicDialControl = netguard.StrictDialControl(true, false)
 
 func newStrictDirectClient(timeout time.Duration) *http.Client {
 	dialTimeout := defaultDialTimeout
@@ -998,11 +1003,8 @@ func newStrictDirectClient(timeout time.Duration) *http.Client {
 		DialContext:           dialer.DialContext,
 		TLSHandshakeTimeout:   defaultTLSHandshakeTimeout,
 		ResponseHeaderTimeout: defaultResponseHeaderTimeout,
-		TLSClientConfig: &tls.Config{
-			MinVersion:         tls.VersionTLS12,
-			InsecureSkipVerify: false,
-		},
-		ForceAttemptHTTP2: true,
+		TLSClientConfig:       netguard.NewStrictTLSConfig(),
+		ForceAttemptHTTP2:     true,
 	}
 	return &http.Client{
 		Transport: transport,
@@ -1038,17 +1040,15 @@ func defaultHTTPClientFactory(proxy *model.ProxyEntry, timeout time.Duration) (*
 	dialer := &net.Dialer{
 		Timeout:   dialTimeout,
 		KeepAlive: 30 * time.Second,
+		Control:   netguard.StrictDialControl(proxy.PublicFeed, false),
 	}
 	transport := &http.Transport{
 		Proxy:                 http.ProxyURL(proxyURL),
 		DialContext:           dialer.DialContext,
 		TLSHandshakeTimeout:   defaultTLSHandshakeTimeout,
 		ResponseHeaderTimeout: defaultResponseHeaderTimeout,
-		TLSClientConfig: &tls.Config{
-			MinVersion:         tls.VersionTLS12,
-			InsecureSkipVerify: false,
-		},
-		ForceAttemptHTTP2: true,
+		TLSClientConfig:       netguard.NewStrictTLSConfig(),
+		ForceAttemptHTTP2:     true,
 	}
 	return &http.Client{
 		Transport: transport,

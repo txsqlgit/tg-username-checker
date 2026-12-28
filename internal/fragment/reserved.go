@@ -63,7 +63,7 @@ var reservedTelegramUsernames = map[string]struct{}{
 // IsReservedTelegramUsername reports whether username is in the curated
 // Telegram system/security/brand reserved handle set.
 func IsReservedTelegramUsername(username string) bool {
-	normalized := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(username), "@"))
+	normalized := normalizeUsername(username)
 	if normalized == "" {
 		return false
 	}

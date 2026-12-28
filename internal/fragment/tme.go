@@ -11,6 +11,8 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+
+	"github.com/k3bit/tg-username-checker/internal/netguard"
 )
 
 // DefaultTmeBaseURL is the live Telegram web preview origin.
@@ -35,28 +37,12 @@ var (
 // into "TAKEN", "EMPTY", "RATE_LIMITED", "BLOCKED", "ERROR", or "UNKNOWN"
 // alongside a compact summary string.
 func ParseTmeResponse(httpStatus int, body string, username string) (tmeStatus string, summary string) {
+	if st, sum, done := classifyHTTPStatus(httpStatus, body); done {
+		return st, sum
+	}
+
 	lowerBody := strings.ToLower(body)
-	hasCF := containsCloudflareMarker(lowerBody)
-
-	switch httpStatus {
-	case 429:
-		return "RATE_LIMITED", "HTTP 429 Too Many Requests"
-	case 403, 503:
-		if hasCF {
-			return "BLOCKED", fmt.Sprintf("HTTP %d (Cloudflare challenge)", httpStatus)
-		}
-		return "BLOCKED", fmt.Sprintf("HTTP %d", httpStatus)
-	case 200:
-		// proceed below
-	default:
-		return "ERROR", fmt.Sprintf("HTTP %d", httpStatus)
-	}
-
-	if hasCF {
-		return "BLOCKED", "Cloudflare challenge"
-	}
-
-	normalizedUser := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(username), "@"))
+	normalizedUser := normalizeUsername(username)
 
 	title := extractFirstCleanMatch(reTmeTitle, body)
 	extra := extractFirstCleanMatch(reTmeExtra, body)
@@ -102,47 +88,11 @@ func ParseTmeResponse(httpStatus int, body string, username string) (tmeStatus s
 	// Meta-only signals (og:title/og:image/og:description) require Telegram markup so
 	// captive portals and ISP block pages fail closed as UNKNOWN instead of TAKEN.
 	if hasProfileDOM || (hasTelegramMarkup && (!isGenericOgTitle || isCustomOgImage || !isGenericOgDesc)) || (desc != "" && !isGenericEmptyDesc) {
-		var parts []string
-		if title != "" {
-			parts = append(parts, title)
-		} else if !isGenericOgTitle {
-			parts = append(parts, ogTitle)
-		}
-		if extra != "" {
-			parts = append(parts, extra)
-		} else if additional != "" && len(parts) == 0 {
-			parts = append(parts, additional)
-		} else if contextLink != "" && len(parts) == 0 {
-			parts = append(parts, contextLink)
-		}
-		if len(parts) == 0 && desc != "" && !isGenericEmptyDesc {
-			parts = append(parts, desc)
-		}
-		if len(parts) == 0 && hasTelegramMarkup && !isGenericOgDesc {
-			parts = append(parts, ogDesc)
-		}
-		if len(parts) == 0 && (hasPhoto || isCustomOgImage) {
-			if normalizedUser != "" {
-				parts = append(parts, "@"+normalizedUser)
-			} else {
-				parts = append(parts, "active profile")
-			}
-		}
-		if len(parts) == 0 && hasVerified {
-			if normalizedUser != "" {
-				parts = append(parts, "@"+normalizedUser+" (verified)")
-			} else {
-				parts = append(parts, "verified profile")
-			}
-		}
-		if len(parts) == 0 {
-			if normalizedUser != "" {
-				parts = append(parts, "@"+normalizedUser)
-			} else {
-				parts = append(parts, "active profile")
-			}
-		}
-		return "TAKEN", truncateRunes(strings.Join(parts, " · "), 120)
+		return "TAKEN", buildTmeProfileSummary(
+			title, ogTitle, extra, additional, contextLink, desc, ogDesc, normalizedUser,
+			isGenericOgTitle, isGenericEmptyDesc, isGenericOgDesc,
+			hasTelegramMarkup, hasPhoto, isCustomOgImage, hasVerified,
+		)
 	}
 
 	// Strict empty-template confirmation: reject captive portals, junk 200 HTML,
@@ -172,14 +122,14 @@ func CheckTmeUsername(ctx context.Context, client *http.Client, tmeBaseURL, user
 	}
 	tmeBaseURL = strings.TrimRight(tmeBaseURL, "/")
 
-	normalizedUser := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(username), "@"))
+	normalizedUser := normalizeUsername(username)
 	targetURL := tmeBaseURL + "/" + url.PathEscape(normalizedUser)
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
 		return "", "", 0, errors.New(sanitizeError(err))
 	}
-	setBrowserHeaders(req)
+	netguard.SetBrowserHeaders(req)
 
 	resp, err := client.Do(req)
 	if err != nil {
@@ -200,32 +150,9 @@ func CheckTmeUsername(ctx context.Context, client *http.Client, tmeBaseURL, user
 // https://t.me/s/{username} into "TAKEN", "EMPTY", "RATE_LIMITED", "BLOCKED",
 // "ERROR", or "UNKNOWN".
 func ParseTmeChannelResponse(httpStatus int, location string, body string, requestBaseURL string, username string) (stageStatus, summary string) {
-	lowerBody := strings.ToLower(body)
-	hasCF := containsCloudflareMarker(lowerBody)
-	normalizedUser := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(username), "@"))
+	normalizedUser := normalizeUsername(username)
 
 	switch httpStatus {
-	case 429:
-		return "RATE_LIMITED", "HTTP 429 Too Many Requests"
-	case 403, 503:
-		if hasCF {
-			return "BLOCKED", fmt.Sprintf("HTTP %d (Cloudflare challenge)", httpStatus)
-		}
-		return "BLOCKED", fmt.Sprintf("HTTP %d", httpStatus)
-	case 200:
-		if hasCF {
-			return "BLOCKED", "Cloudflare challenge"
-		}
-		if strings.Contains(lowerBody, "tgme_channel_info") ||
-			strings.Contains(lowerBody, "tgme_widget_message") ||
-			strings.Contains(lowerBody, "tgme_page_title") {
-			return "TAKEN", "публичный канал t.me/s/"
-		}
-		snippet := compactSnippet(body, 120)
-		if snippet == "" {
-			return "UNKNOWN", "unrecognized t.me/s/ response"
-		}
-		return "UNKNOWN", snippet
 	case 301, 302, 303, 307, 308:
 		if strings.TrimSpace(location) == "" || normalizedUser == "" {
 			return "ERROR", "подозрительный редирект t.me/s/"
@@ -249,9 +176,23 @@ func ParseTmeChannelResponse(httpStatus int, location string, body string, reque
 			return "EMPTY", "нет публичного канала"
 		}
 		return "ERROR", "подозрительный редирект t.me/s/"
-	default:
-		return "ERROR", fmt.Sprintf("HTTP %d", httpStatus)
 	}
+
+	if st, sum, done := classifyHTTPStatus(httpStatus, body); done {
+		return st, sum
+	}
+
+	lowerBody := strings.ToLower(body)
+	if strings.Contains(lowerBody, "tgme_channel_info") ||
+		strings.Contains(lowerBody, "tgme_widget_message") ||
+		strings.Contains(lowerBody, "tgme_page_title") {
+		return "TAKEN", "публичный канал t.me/s/"
+	}
+	snippet := compactSnippet(body, 120)
+	if snippet == "" {
+		return "UNKNOWN", "unrecognized t.me/s/ response"
+	}
+	return "UNKNOWN", snippet
 }
 
 // CheckTmeChannelPreview fetches GET {tmeBaseURL}/s/{username} without
@@ -266,19 +207,16 @@ func CheckTmeChannelPreview(ctx context.Context, client *http.Client, tmeBaseURL
 	}
 	tmeBaseURL = strings.TrimRight(tmeBaseURL, "/")
 
-	normalizedUser := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(username), "@"))
+	normalizedUser := normalizeUsername(username)
 	targetURL := tmeBaseURL + "/s/" + url.PathEscape(normalizedUser)
 
-	noRedir := *client
-	noRedir.CheckRedirect = func(*http.Request, []*http.Request) error {
-		return http.ErrUseLastResponse
-	}
+	noRedir := netguard.NoRedirectClient(client)
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
 		return "", "", 0, errors.New(sanitizeError(err))
 	}
-	setBrowserHeaders(req)
+	netguard.SetBrowserHeaders(req)
 
 	resp, err := noRedir.Do(req)
 	if err != nil {
@@ -293,6 +231,53 @@ func CheckTmeChannelPreview(ctx context.Context, client *http.Client, tmeBaseURL
 
 	stageStatus, summary = ParseTmeChannelResponse(resp.StatusCode, resp.Header.Get("Location"), string(bodyBytes), tmeBaseURL, normalizedUser)
 	return stageStatus, summary, resp.StatusCode, nil
+}
+
+func buildTmeProfileSummary(
+	title, ogTitle, extra, additional, contextLink, desc, ogDesc, normalizedUser string,
+	isGenericOgTitle, isGenericEmptyDesc, isGenericOgDesc, hasTelegramMarkup, hasPhoto, isCustomOgImage, hasVerified bool,
+) string {
+	var parts []string
+	if title != "" {
+		parts = append(parts, title)
+	} else if !isGenericOgTitle {
+		parts = append(parts, ogTitle)
+	}
+
+	switch {
+	case extra != "":
+		parts = append(parts, extra)
+	case additional != "" && len(parts) == 0:
+		parts = append(parts, additional)
+	case contextLink != "" && len(parts) == 0:
+		parts = append(parts, contextLink)
+	}
+
+	if len(parts) > 0 {
+		return truncateRunes(strings.Join(parts, " · "), 120)
+	}
+	if desc != "" && !isGenericEmptyDesc {
+		return truncateRunes(desc, 120)
+	}
+	if hasTelegramMarkup && !isGenericOgDesc {
+		return truncateRunes(ogDesc, 120)
+	}
+	if hasPhoto || isCustomOgImage {
+		if normalizedUser != "" {
+			return "@" + normalizedUser
+		}
+		return "active profile"
+	}
+	if hasVerified {
+		if normalizedUser != "" {
+			return "@" + normalizedUser + " (verified)"
+		}
+		return "verified profile"
+	}
+	if normalizedUser != "" {
+		return "@" + normalizedUser
+	}
+	return "active profile"
 }
 
 func extractFirstCleanMatch(re *regexp.Regexp, body string) string {

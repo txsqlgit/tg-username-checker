@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/k3bit/tg-username-checker/internal/model"
+	"github.com/k3bit/tg-username-checker/internal/netguard"
 )
 
 func TestNewHTTPClient_SecurityDefaults(t *testing.T) {
@@ -121,31 +122,6 @@ func TestCheckUsername_ZeroCookiesAndRedirect(t *testing.T) {
 	res2 := CheckUsername(context.Background(), client, srv.URL, "zqxwvk94821m", false)
 	if res2.Status != model.StatusAvailable {
 		t.Fatalf("expected AVAILABLE on redirect, got %+v", res2)
-	}
-
-	// CheckProxyReachable should return ok for 200 without CF.
-	if _, ok, reason := CheckProxyReachable(context.Background(), client, srv.URL); !ok {
-		t.Fatalf("expected reachable proxy, got ok=%v reason=%q", ok, reason)
-	}
-}
-
-func TestCheckProxyReachable_RejectsCloudflareAndNon200(t *testing.T) {
-	srvCF := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`<title>Just a moment...</title>`))
-	}))
-	defer srvCF.Close()
-
-	srv403 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusForbidden)
-	}))
-	defer srv403.Close()
-
-	client, _ := NewHTTPClient(nil, 5*time.Second)
-	if _, ok, reason := CheckProxyReachable(context.Background(), client, srvCF.URL); ok || reason != "Cloudflare challenge" {
-		t.Fatalf("CF check -> ok=%v reason=%q", ok, reason)
-	}
-	if _, ok, reason := CheckProxyReachable(context.Background(), client, srv403.URL); ok || reason != "HTTP 403" {
-		t.Fatalf("403 check -> ok=%v reason=%q", ok, reason)
 	}
 }
 
@@ -610,10 +586,10 @@ func TestKillSwitchDialer_SSRFPipelinePolicy(t *testing.T) {
 	}
 	for _, raw := range alwaysBlocked {
 		ip := netip.MustParseAddr(raw)
-		if err := checkDialIPAllowed(ip, false); !errors.Is(err, errProxySSRFBlocked) {
+		if err := netguard.CheckDialIP(ip, false); !errors.Is(err, errProxySSRFBlocked) {
 			t.Errorf("ip %s (custom) should be blocked, got %v", raw, err)
 		}
-		if err := checkDialIPAllowed(ip, true); !errors.Is(err, errProxySSRFBlocked) {
+		if err := netguard.CheckDialIP(ip, true); !errors.Is(err, errProxySSRFBlocked) {
 			t.Errorf("ip %s (public) should be blocked, got %v", raw, err)
 		}
 	}
@@ -621,17 +597,17 @@ func TestKillSwitchDialer_SSRFPipelinePolicy(t *testing.T) {
 	privateIPs := []string{"10.0.0.5", "172.16.0.1", "192.168.1.10", "fd00::1"}
 	for _, raw := range privateIPs {
 		ip := netip.MustParseAddr(raw)
-		if err := checkDialIPAllowed(ip, true); !errors.Is(err, errProxySSRFBlocked) {
+		if err := netguard.CheckDialIP(ip, true); !errors.Is(err, errProxySSRFBlocked) {
 			t.Errorf("private ip %s must be blocked for public feeds, got %v", raw, err)
 		}
-		if err := checkDialIPAllowed(ip, false); err != nil {
+		if err := netguard.CheckDialIP(ip, false); err != nil {
 			t.Errorf("private ip %s should be allowed for custom proxies, got %v", raw, err)
 		}
 	}
 
 	for _, raw := range []string{"1.1.1.1", "8.8.8.8", "198.51.100.10", "2606:4700:4700::1111"} {
 		ip := netip.MustParseAddr(raw)
-		if err := checkDialIPAllowed(ip, true); err != nil {
+		if err := netguard.CheckDialIP(ip, true); err != nil {
 			t.Errorf("public ip %s unexpectedly blocked: %v", raw, err)
 		}
 	}

@@ -16,14 +16,6 @@ const (
 	softBlockDetails      = "Fragment вернул пустую страницу / редирект на главную (soft rate-limit прокси)"
 )
 
-var cloudflareMarkers = []string{
-	"cf-browser-verification",
-	"challenge-platform",
-	"just a moment...",
-	"attention required! | cloudflare",
-	"cf-turnstile",
-}
-
 var (
 	reHeaderStatus = regexp.MustCompile(`(?is)<[a-z0-9]+\b[^>]*class\s*=\s*["'][^"']*\btm-section-header-status\b[^"']*\b(tm-status-(?:avail|taken|unavail|banned))\b[^"']*["'][^>]*>(.*?)</[a-z0-9]+>`)
 	reHeaderStatusRev = regexp.MustCompile(`(?is)<[a-z0-9]+\b[^>]*class\s*=\s*["'][^"']*\b(tm-status-(?:avail|taken|unavail|banned))\b[^"']*\btm-section-header-status\b[^"']*["'][^>]*>(.*?)</[a-z0-9]+>`)
@@ -46,30 +38,20 @@ type statusMatch struct {
 // ParseResponse converts an HTTP response from fragment.com into a canonical
 // Status and detail string.
 func ParseResponse(httpStatus int, finalURL string, body string, username string, isFourChar bool) (model.Status, string) {
-	lowerBody := strings.ToLower(body)
-	hasCF := containsCloudflareMarker(lowerBody)
-
-	// 1. Evaluate HTTP status before HTML parsing.
-	switch httpStatus {
-	case 429:
-		return model.StatusRateLimited, "HTTP 429 Too Many Requests"
-	case 403, 503:
-		if hasCF {
-			return model.StatusBlocked, fmt.Sprintf("HTTP %d (Cloudflare challenge)", httpStatus)
+	// 1-2. Evaluate HTTP status and Cloudflare challenge markers before HTML parsing.
+	if st, sum, done := classifyHTTPStatus(httpStatus, body); done {
+		switch st {
+		case "RATE_LIMITED":
+			return model.StatusRateLimited, sum
+		case "BLOCKED":
+			return model.StatusBlocked, sum
+		default:
+			return model.StatusError, sum
 		}
-		return model.StatusBlocked, fmt.Sprintf("HTTP %d", httpStatus)
-	case 200:
-		// proceed below
-	default:
-		return model.StatusError, fmt.Sprintf("HTTP %d", httpStatus)
 	}
 
-	// 2. Evaluate Cloudflare challenge markers before Fragment HTML parsing.
-	if hasCF {
-		return model.StatusBlocked, "Cloudflare challenge"
-	}
-
-	target := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(username), "@"))
+	lowerBody := strings.ToLower(body)
+	target := normalizeUsername(username)
 	isQueryRedirect := isQueryURL(finalURL)
 
 	// 3. Isolate the exact data-username="@{username}" row when present.
@@ -144,15 +126,6 @@ func isFragmentEmptyShell(lowerBody string) bool {
 	return strings.Contains(lowerBody, "fragment") &&
 		strings.Contains(lowerBody, "usernames") &&
 		strings.Contains(lowerBody, "numbers")
-}
-
-func containsCloudflareMarker(lowerBody string) bool {
-	for _, marker := range cloudflareMarkers {
-		if strings.Contains(lowerBody, marker) {
-			return true
-		}
-	}
-	return false
 }
 
 func isQueryURL(rawURL string) bool {
