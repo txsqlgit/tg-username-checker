@@ -546,6 +546,10 @@ func TestFastFailClosedOrder_OpportunisticWarmup_AndConcurrentTmeNFT(t *testing.
 	var bootCalls, tmeHits, nftHits, offerHits atomic.Int32
 	var tmeEntered, nftEntered atomic.Int32
 	bothInFlight := make(chan struct{})
+	var bothOnce sync.Once
+	markBoth := func() {
+		bothOnce.Do(func() { close(bothInFlight) })
+	}
 
 	fragSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -591,11 +595,7 @@ func TestFastFailClosedOrder_OpportunisticWarmup_AndConcurrentTmeNFT(t *testing.
 			return
 		}
 		if tmeEntered.Add(1) == 1 && nftEntered.Load() >= 1 {
-			select {
-			case <-bothInFlight:
-			default:
-				close(bothInFlight)
-			}
+			markBoth()
 		}
 		select {
 		case <-bothInFlight:
@@ -609,11 +609,7 @@ func TestFastFailClosedOrder_OpportunisticWarmup_AndConcurrentTmeNFT(t *testing.
 	nftSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		nftHits.Add(1)
 		if nftEntered.Add(1) == 1 && tmeEntered.Load() >= 1 {
-			select {
-			case <-bothInFlight:
-			default:
-				close(bothInFlight)
-			}
+			markBoth()
 		}
 		select {
 		case <-bothInFlight:
